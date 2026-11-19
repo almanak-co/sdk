@@ -8,6 +8,14 @@ its changelog is on the `v2` branch.
 
 ## [Unreleased]
 
+### Added
+- Opt-in live QA under `scripts/live_qa`, outside default pytest and CI. The read
+  level runs `almanak ax` reads on the public endpoints without a key, compares them
+  with direct reads and reports each case as pass, fail or blocked. The write level
+  runs a tiny Aave V4 supply and full withdrawal with real funds, behind
+  `ALMANAK_QA_SPEND_REAL_FUNDS=1`, an operator's own wallet, fee ceilings and a typed
+  confirmation of the preview. `skills/almanak-qa` teaches an agent both.
+
 ### Changed
 - `almanak ax revoke-exchange` on a wallet with nothing left to revoke exits 0 instead
   of failing with `invalid_input` and exit 1. It plans and signs nothing and reports
