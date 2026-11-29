@@ -816,15 +816,18 @@ def standing(refusal, outcomes):
     The ceiling is checked when each step is prepared, so a later step can be refused
     after earlier ones were mined. Nothing was signed for the refused step and no record
     is kept for it, so the refusal itself is the only place that says the request is half
-    done. A first-step refusal, and every other kind, is returned unchanged.
+    done. A rerun is a new command that plans from current state, not from these
+    outcomes, so the message never says a rerun resumes the request. A first-step
+    refusal, and every other kind, is returned unchanged.
     """
     mined = [item.operation.kind for item in outcomes if item.success]
     if refusal is None or refusal.kind != "gas_fee_quote" or not mined:
         return refusal
     return DataError(
         refusal.kind,
-        f"{refusal}; the steps of this request already mined stand ({', '.join(mined)}), "
-        "and running the same command again reuses them",
+        f"{refusal}; the steps of this request already mined stand ({', '.join(mined)}); "
+        "running the same command again plans from the current balances and allowances "
+        "and can send a mined step again",
         code=refusal.code,
         transient=refusal.transient,
         details=refusal.details,

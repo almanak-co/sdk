@@ -568,11 +568,12 @@ def test_a_fee_refusal_on_a_later_step_still_reports_the_steps_sent(desk):
     assert [item["operation"] for item in result["outcomes"]] == ["approve"]
     assert result["outcomes"][0]["transaction"]
     assert result["executed"] and not result["completed"]
-    # The approval was mined, so the refusal says it stands and that a retry reuses it.
+    # The approval was mined, so the refusal says it stands and that a rerun plans afresh.
     assert result["refused"] == {
         "kind": "gas_fee_quote",
         "message": "fee quote is above the ceiling; the steps of this request already "
-        "mined stand (approve), and running the same command again reuses them",
+        "mined stand (approve); running the same command again plans from the current "
+        "balances and allowances and can send a mined step again",
     }
 
 
@@ -587,7 +588,8 @@ def test_a_fee_refusal_names_mined_steps_only_when_the_request_has_some():
     assert (after.kind, after.details) == ("gas_fee_quote", {"a": 1})
     assert str(after) == (
         "above the ceiling; the steps of this request already mined stand "
-        "(approve, approve), and running the same command again reuses them"
+        "(approve, approve); running the same command again plans from the current "
+        "balances and allowances and can send a mined step again"
     )
     # A first step, a reverted step and every other refusal are left as they are.
     assert ax_actions.standing(fee, []) is fee
