@@ -784,6 +784,16 @@ history may not report the next one. The gas limit is the estimate with a 25% bu
 and at most `--max-gas-limit`, 1,200,000 unless stated. Reads are no older than 120
 seconds.
 
+A later step can therefore be refused after earlier ones were mined. A
+`gas_fee_quote` refusal then says that the mined steps of the request stand, names
+them, and says that the same command reuses them: nothing was signed for the refused
+step, so `ax recover` lists nothing for it. The ceiling is still checked one
+transaction at a time and is never a total for the action. A `gas_price` refusal
+names the parts of the bid: the base fee, the multiplier applied to it and the tip,
+and the node's gas price where that set the bid. The quote is read from one block, so
+one block with a high tip can produce a bid far above the market, and a retry quotes
+again.
+
 | Option | Meaning |
 | --- | --- |
 | market selection | The same flags or `--config` file as `ax lending-reserve`. |

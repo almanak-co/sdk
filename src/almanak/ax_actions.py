@@ -806,7 +806,29 @@ def executed(runtime, start: int, interrupt) -> dict:
         if refusal is None:
             raise
         raise refusal from None
-    return executed_result(state, state.outcomes[start:], refusal or runtime.refused)
+    outcomes = state.outcomes[start:]
+    return executed_result(state, outcomes, standing(refusal or runtime.refused, outcomes))
+
+
+def standing(refusal, outcomes):
+    """A fee-ceiling refusal that also says which mined steps of the request stand.
+
+    The ceiling is checked when each step is prepared, so a later step can be refused
+    after earlier ones were mined. Nothing was signed for the refused step and no record
+    is kept for it, so the refusal itself is the only place that says the request is half
+    done. A first-step refusal, and every other kind, is returned unchanged.
+    """
+    mined = [item.operation.kind for item in outcomes if item.success]
+    if refusal is None or refusal.kind != "gas_fee_quote" or not mined:
+        return refusal
+    return DataError(
+        refusal.kind,
+        f"{refusal}; the steps of this request already mined stand ({', '.join(mined)}), "
+        "and running the same command again reuses them",
+        code=refusal.code,
+        transient=refusal.transient,
+        details=refusal.details,
+    )
 
 
 def recorded_failure(runtime, start: int, exc: Exception) -> DataError | None:

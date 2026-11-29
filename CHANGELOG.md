@@ -48,6 +48,19 @@ its changelog is on the `v2` branch.
   lock timeout or loopback error on the first renewal after a stall no longer ends the
   command either; only a gateway refusal, or unavailability that outlasts both that
   window and the confirmed lease, ends it (#60).
+- A direct `almanak ax --execute` action whose later step is refused with
+  `gas_fee_quote` after earlier steps were mined now says so in the refusal: the mined
+  steps of the request stand, they are named, and running the same command again
+  reuses them. Before, the message named only the refused step's cost and ceiling, and
+  `ax recover` listed nothing, because nothing was signed for that step. A refusal on
+  the first step is unchanged. The fee ceiling is still checked one transaction at a
+  time (#37).
+- A `gas_price` refusal of a freshly quoted step names the parts of the bid beside the
+  quote and the ceiling: the base fee, the `base_fee_multiplier_bps` applied to it and
+  the priority fee, and the node's gas price where that floored the bid. It also says
+  that the quote is from one block and that a retry quotes again, since one block with
+  a high tip is enough to produce a bid far above the market. How the bid is computed
+  and when it is refused are unchanged (#37).
 - With the lease no longer ending at its expiry, the age of a broadcast's own checks
   is bounded instead. The checks it made before the journal lock (authority,
   simulation, fees, a calldata deadline) are held to the coordinator lease under that

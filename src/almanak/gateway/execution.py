@@ -976,7 +976,8 @@ def validate_quoted_budget(backend, state, operation, before, fees, exposure):
     """
     gas, price = fees["gas"], fees["gas_price"]
     try:
-        validate_budget(state, operation, before.native_balance, gas, price, exposure)
+        quote = fees.get("fee_quote")
+        validate_budget(state, operation, before.native_balance, gas, price, exposure, quote)
     except DataError as exc:
         if exc.kind != "gas_fee_quote" or not exposure:
             raise

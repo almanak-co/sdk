@@ -568,10 +568,33 @@ def test_a_fee_refusal_on_a_later_step_still_reports_the_steps_sent(desk):
     assert [item["operation"] for item in result["outcomes"]] == ["approve"]
     assert result["outcomes"][0]["transaction"]
     assert result["executed"] and not result["completed"]
+    # The approval was mined, so the refusal says it stands and that a retry reuses it.
     assert result["refused"] == {
         "kind": "gas_fee_quote",
-        "message": "fee quote is above the ceiling",
+        "message": "fee quote is above the ceiling; the steps of this request already "
+        "mined stand (approve), and running the same command again reuses them",
     }
+
+
+def test_a_fee_refusal_names_mined_steps_only_when_the_request_has_some():
+    from almanak.gateway.ethereum import DataError
+
+    def step(kind, success=True):
+        return SimpleNamespace(operation=SimpleNamespace(kind=kind), success=success)
+
+    fee = DataError("gas_fee_quote", "above the ceiling", details={"a": 1})
+    after = ax_actions.standing(fee, [step("approve"), step("approve")])
+    assert (after.kind, after.details) == ("gas_fee_quote", {"a": 1})
+    assert str(after) == (
+        "above the ceiling; the steps of this request already mined stand "
+        "(approve, approve), and running the same command again reuses them"
+    )
+    # A first step, a reverted step and every other refusal are left as they are.
+    assert ax_actions.standing(fee, []) is fee
+    assert ax_actions.standing(fee, [step("approve", success=False)]) is fee
+    price = DataError("gas_price", "quote above the price ceiling")
+    assert ax_actions.standing(price, [step("approve")]) is price
+    assert ax_actions.standing(None, [step("approve")]) is None
 
 
 def failing_after_the_approval(desk, failure):
