@@ -239,6 +239,20 @@ def test_dilution_totals_skip_intervals_without_fees():
     assert (share, earning, unmeasured) == (Fraction(1, 4), 2, 1)
 
 
+def test_an_interval_whose_sample_reads_zero_active_liquidity_is_counted_as_unmeasured():
+    credited_fees, kept, share, earning, unmeasured = diluted(10**6, [((100, 200), 0)])
+    assert (credited_fees, kept) == ((100, 200), (100, 200))
+    assert (share, earning, unmeasured) == (Fraction(0), 1, 1)
+
+
+def test_an_unexpected_error_degrades_the_estimate_and_not_the_report():
+    state, prepared, target = in_range_run(ACTIVE)
+    del prepared.timelines[target]
+    block = reporting.dilution_report(state, SimpleNamespace(book=prepared), target)
+    assert block["measurement_status"] == "unavailable"
+    assert block["reason"].startswith("KeyError")
+
+
 def test_position_report_labels_the_estimate_and_leaves_credited_fees_alone():
     state, prepared, target = in_range_run(ACTIVE)
     block = reporting.dilution_report(state, SimpleNamespace(book=prepared), target)

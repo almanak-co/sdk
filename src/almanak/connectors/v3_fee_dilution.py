@@ -25,12 +25,15 @@ def diluted(liquidity, intervals):
     `fees` are the credited fees of the interval in both assets and `active` is the
     pool's active liquidity while the position was in range, or None when neither sample
     of the interval had the price inside the range. Such an interval keeps its fees
-    undiluted and is counted, because no active liquidity was measured for it.
+    undiluted and is counted, because no active liquidity was measured for it. A sample
+    that reads zero active liquidity is treated the same way: fees accrued in the
+    interval, so other liquidity was active at some point after the sample.
     """
     credited, estimate, share, earning, unmeasured = [0, 0], [0, 0], Fraction(0), 0, 0
-    for fees, active in intervals:
+    for fees, sampled in intervals:
         if not any(fees):
             continue
+        active = sampled or None
         earning += 1
         unmeasured += active is None
         for index, amount in enumerate(fees):
@@ -107,6 +110,10 @@ def estimate(state, book, target):
             unmeasured += missing
     except ValueError as error:
         return {"measurement_status": "unavailable", "reason": str(error)}
+    except Exception as error:
+        # The estimate is credited nowhere, so an unexpected failure degrades this one
+        # block and never the whole report.
+        return {"measurement_status": "unavailable", "reason": f"{type(error).__name__}: {error}"}
     return {
         "measurement_status": "estimated",
         "method": METHOD,

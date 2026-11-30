@@ -140,10 +140,8 @@ the curve drops to the lower indexes read there. When rates rose it steps up
 instead. The on-chain index itself never decreases: a step down removes the
 model's own excess of that one interval. A strategy sees it as a supplied balance
 or a debt that is slightly smaller at a boundary than one second before it, with
-no protocol event. Steps down are ordinary, not rare: on a reconstruction of one
-week of Base USDC rates about half of the boundaries stepped down, by at most 0.7
-parts per million of the balance with hourly samples, 8.3 with six-hourly samples
-and 63 with daily samples.
+no protocol event. Steps down are ordinary, not rare: one can follow any interval
+in which rates fell.
 
 Consequences for a strategy:
 
@@ -162,7 +160,7 @@ Consequences for a strategy:
 The models carry this in their identifiers
 (`aave-v3-revision11-economic-indices-v2`,
 `sparklend-revision4-economic-indices-v2`). A dataset prepared under `-v1` is
-refused; prepare it again.
+refused.
 
 ### Latency and sampled pool state
 
@@ -199,12 +197,12 @@ report therefore carries `diluted_fee_estimate` beside its credited fees:
 
 | Field | Meaning |
 | --- | --- |
-| `measurement_status` | `estimated`, or `unavailable` with a `reason`. |
+| `measurement_status` | `estimated`, or `unavailable` with a `reason`. An error while estimating makes this one block `unavailable` and leaves the rest of the report intact. |
 | `interval_fees` | The credited fees, collected and uncollected, measured again per sample interval. Rounding each interval can leave it a few base units below the credited total. |
 | `diluted_fees` | The same intervals, each multiplied by `A / (A + L)`. |
 | `max_pool_liquidity_share` | The largest `L / (A + L)` among those intervals. |
 | `fee_intervals` | Sample intervals that earned fees. |
-| `fee_intervals_without_active_liquidity` | Of those, intervals whose two samples both priced the pool outside the range. Their fees stay undiluted, because no active liquidity was measured for them. |
+| `fee_intervals_without_active_liquidity` | Of those, intervals whose two samples both priced the pool outside the range, or whose sample read zero active liquidity. Their fees stay undiluted, because no active liquidity was measured for them. |
 
 `A` is the pool's active liquidity at the interval's first sample when the price
 there is inside the range, otherwise at its second. The estimate assumes the
