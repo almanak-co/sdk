@@ -591,11 +591,33 @@ def test_a_fee_refusal_names_mined_steps_only_when_the_request_has_some():
         "(approve, approve); running the same command again plans from the current "
         "balances and allowances and can send a mined step again"
     )
+    # Every ceiling that ends the request names the mined steps the same way.
+    for kind in ("gas_price", "gas_limit", "gas_budget"):
+        after = ax_actions.standing(DataError(kind, "above"), [step("withdraw")])
+        assert (after.kind, str(after)) == (
+            kind,
+            "above; the steps of this request already mined stand (withdraw); running "
+            "the same command again plans from the current balances and allowances and "
+            "can send a mined step again",
+        )
+    # A refused bid keeps that its quote is from one block but no longer invites a retry.
+    bid = DataError(
+        "gas_price",
+        "quoted 9 wei, max_gas_price_wei is 5; the bid is 9 wei; the quote is from one "
+        "block, so a retry quotes again",
+    )
+    after = ax_actions.standing(bid, [step("withdraw")])
+    assert "retry" not in str(after)
+    assert str(after).startswith(
+        "quoted 9 wei, max_gas_price_wei is 5; the bid is 9 wei; the quote is from one "
+        "block; the steps of this request already mined stand (withdraw); "
+    )
     # A first step, a reverted step and every other refusal are left as they are.
     assert ax_actions.standing(fee, []) is fee
     assert ax_actions.standing(fee, [step("approve", success=False)]) is fee
-    price = DataError("gas_price", "quote above the price ceiling")
-    assert ax_actions.standing(price, [step("approve")]) is price
+    assert ax_actions.standing(bid, []) is bid
+    other = DataError("health_factor", "below the floor")
+    assert ax_actions.standing(other, [step("approve")]) is other
     assert ax_actions.standing(None, [step("approve")]) is None
 
 

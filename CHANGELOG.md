@@ -90,8 +90,9 @@ its changelog is on the `v2` branch.
   spends of that coin, and says that the request stated again needs no other approval
   only when every coin it spends is covered.
 - A direct `almanak ax --execute` action whose later step is refused with
-  `gas_fee_quote` after earlier steps were mined now says so in the refusal: the mined
-  steps of the request stand and they are named. It also says that running the same
+  `gas_price`, `gas_limit`, `gas_budget` or `gas_fee_quote` after earlier steps were
+  mined now says so in the refusal: the mined steps of the request stand and they are
+  named. It also says that running the same
   command again plans from the current balances and allowances and can send a mined
   step again, because a direct command is not resumed. Before, the message named only
   the refused step's cost and ceiling, and `ax recover` listed nothing, because nothing
@@ -102,7 +103,9 @@ its changelog is on the `v2` branch.
   `base_fee_multiplier_bps` applied to it and the priority fee, and the node's gas
   price where that floored the bid. It also says that the quote is from one block and
   that a retry quotes again, since one block with a high tip is enough to produce a bid
-  far above the market. A replacement priced above its quote, and a refusal without a
+  far above the market. After a mined step it keeps that the quote is from one block
+  and drops the retry, since a rerun can send the mined step again. A replacement
+  priced above its quote, and a refusal without a
   quote, keep the price and the ceiling only. How the bid is computed and when it is
   refused are unchanged (#37).
 

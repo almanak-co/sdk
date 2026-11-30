@@ -126,6 +126,14 @@ def test_budget_admission_carries_the_quote_into_the_price_refusal(monkeypatch):
 
     kind, message = refusal(lambda: admit(3 * 10**9))
     assert kind == "gas_price" and message.endswith("a priority fee of 1000000000 wei" + RETRY)
+    # The production call site hands the quote it priced the step with to the check.
+    from almanak.gateway import execution
+
+    before = SimpleNamespace(native_balance=balance, block=None)
+    fees = {"gas": 100_000, "gas_price": 3 * 10**9, "fee_quote": spike}
+    assert refusal(
+        lambda: execution.validate_quoted_budget(None, state, operation, before, fees, 0)
+    ) == (kind, message)
     # Within the ceilings the quote changes nothing: the budget checks run as before.
     admit(10**9)
     short = AssetAmount(asset=ETH, amount=10**14)
