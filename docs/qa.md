@@ -609,25 +609,38 @@ ALMANAK_QA_SPEND_REAL_FUNDS=1 uv run --locked python -m scripts.live_qa writes \
   --output artifacts/live-writes
 ```
 
-Then execute, on the same transport, with a new output directory. At a terminal
-the check previews again and asks you to type the phrase,
-`supply <amount> <market> and withdraw`; a non-interactive caller passes it with
-`--confirm`. Anything else signs nothing. The phrase is predictable from the
-market and amount, and a `--confirm` given at the start is accepted after the
-preview without a further answer. Passing it approves the round trip before this
-run's preview is shown, so pass it only after reading the first run's preview.
+The phrase has the form `supply <amount> <market> and withdraw <digest>`. The
+digest is eight hex digits of SHA-256 over the supply preview's planned
+operation, contract and nonce and its `position_before`; gas figures are left
+out, since they move every block. The request alone does not give it, so the
+phrase is learned from a run that printed a preview.
+
+Then execute, on the same transport, with a new output directory. The check
+previews again and accepts the phrase only when this preview has the same
+digest. At a terminal it asks you to type the phrase; a non-interactive caller
+passes it with `--confirm`, which is then accepted without a further answer.
+Anything else signs nothing. When the preview moved, because the wallet sent a
+transaction or its position changed, the old phrase is refused, nothing is
+signed, and the check prints the new preview and its phrase: read that preview
+before passing it. Passing the phrase approves the round trip before this run's
+own preview is shown. The digest is a check of the script, not a secret: a
+caller who reads the chain and the code could compute it without a preview.
 
 ```bash
 ALMANAK_QA_SPEND_REAL_FUNDS=1 uv run --locked python -m scripts.live_qa writes \
   --market ethereum-usdc --amount 100000 --wallet <wallet directory> \
   --public-rpc publicnode \
   --max-gas-price-wei 20000000000 --max-transaction-fee 10000000000000000 \
-  --output artifacts/live-writes-executed --execute
+  --output artifacts/live-writes-executed --execute \
+  --confirm "supply 100000 ethereum-usdc and withdraw <digest>"
 ```
 
 After the confirmation it supplies, previews the withdrawal and withdraws the
-whole supplied balance, waiting for each transaction; it does not time out or
-kill an executing command. It exits 0 only when both actions completed and the
+whole supplied balance, waiting for each transaction; it does not time out an
+executing command. On Ctrl-C, SIGTERM or SIGHUP it sends the signal to the
+executing command, which defers it to its next step boundary, waits for the
+command to end and keeps all it printed, `steps_sent` included, in the report.
+A further Ctrl-C is sent on too, and the check still waits. It exits 0 only when both actions completed and the
 position is empty, and writes `summary.md`, with each transaction hash, and
 `writes.json`.
 
@@ -679,9 +692,11 @@ It stops and exits 1, leaving the rest to you, when:
   zero, or lacks them, so the check could not confirm the position is empty.
   Read the position with `ax lending-position`.
 
-A run stopped by an exception, Ctrl-C included, still writes `summary.md` and
-`writes.json` before it ends: every command that returned, with its transactions,
-and a verdict that names the command that was running. Once an executing command
+A run stopped by an exception, Ctrl-C, SIGTERM and SIGHUP included, still writes
+`summary.md` and `writes.json` before it ends: every command that returned, with
+its transactions and standard error, a command the signal stopped with all it
+printed, the transactions of its `steps_sent` line among them, and a verdict that
+names the command that was running. Once an executing command
 has started, the verdict says that its outcome is not known and that the supplied
 amount may still be in the market; resolve it as for a withdrawal that did not
 complete. Its transactions in `summary.md` then name the interrupted command as

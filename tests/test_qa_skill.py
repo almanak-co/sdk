@@ -20,7 +20,8 @@ PLACEHOLDERS = {
     "<wei>": "20000000000",
     "<fee>": "10000000000000000",
     "<new directory>": "artifacts/live-writes",
-    "<phrase>": "supply 100000 ethereum-usdc and withdraw",
+    # The digest at the end comes from a preview; any eight hex digits parse.
+    "<phrase>": "supply 100000 ethereum-usdc and withdraw 0123abcd",
     "<version>": "3.2.1",
     "<text>": "gmx_v2",
     "<path>": "record",
@@ -88,7 +89,10 @@ def test_the_write_level_previews_first_and_executes_only_with_the_phrase(tmp_pa
         assert writes.gates(request, {writes.SPEND_ENV: "1"}) == [
             "--wallet holds no wallet.json from `almanak wallet create`"
         ]
-        assert writes.confirmation_phrase(request) == PLACEHOLDERS["<phrase>"]
+        # The phrase the check prints has the skill's form, with a preview's digest.
+        stated, digest = writes.confirmation_phrase(request, {}).rsplit(" ", 1)
+        assert stated == PLACEHOLDERS["<phrase>"].rsplit(" ", 1)[0]
+        assert re.fullmatch("[0-9a-f]{8}", digest)
 
 
 def test_the_sizes_the_skill_suggests_are_the_ones_the_check_enforces():

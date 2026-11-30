@@ -167,7 +167,9 @@ Show the user the preview the command printed: the market, the amount in whole
 units, `position_before`, the first step with its gas figures, and the fee bound
 (four times `--max-transaction-fee` at most). Repeat that executing spends real
 funds. Then ask them to confirm, and wait. The command prints the exact
-confirmation phrase; it has the form `supply <amount> <market> and withdraw`.
+confirmation phrase; it has the form
+`supply <amount> <market> and withdraw <digest>`, where the digest is taken over
+this preview. Copy it from the output; never compose it yourself.
 
 A reply that is not a clear yes to this exact round trip is a no. One
 confirmation covers one round trip.
@@ -181,10 +183,13 @@ another new output directory, `--execute` and the phrase:
 ALMANAK_QA_SPEND_REAL_FUNDS=1 uv run --locked python -m scripts.live_qa writes --market <market> --amount <base units> --wallet <wallet directory> --public-rpc publicnode --max-gas-price-wei <wei> --max-transaction-fee <fee> --output <new directory> --execute --confirm "<phrase>"
 ```
 
-The check accepts the phrase you pass without asking again, so passing it is the
-user's approval: never pass it before they confirm.
+The check previews again and accepts the phrase only while that preview has the
+same digest; it does not ask again, so passing it is the user's approval: never
+pass it before they confirm. If it refuses with "Not confirmed" because the
+preview moved, nothing was signed: show the user the new preview it printed and
+ask again before passing its new phrase.
 
-It previews again, supplies, previews the withdrawal and withdraws everything. It
+Once confirmed, it supplies, previews the withdrawal and withdraws everything. It
 waits for each transaction to be mined: give it at least twenty minutes and never
 kill it. Run nothing else for that wallet meanwhile.
 

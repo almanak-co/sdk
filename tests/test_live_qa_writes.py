@@ -6,6 +6,11 @@ check for real.
 """
 
 import json
+import os
+import signal
+import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -19,7 +24,8 @@ from scripts.live_qa import cli, writes
 SPEND = {writes.SPEND_ENV: "1"}
 POSITION_EMPTY = {"supplied_shares": "0", "debt_shares": "0"}
 POSITION_HELD = {"supplied_shares": "99", "debt_shares": "0"}
-PHRASE = "supply 100000 ethereum-usdc and withdraw"
+# The phrase of a request alone: what any caller can write before seeing a preview.
+REQUEST_ONLY_PHRASE = "supply 100000 ethereum-usdc and withdraw"
 
 
 @pytest.fixture
@@ -56,8 +62,24 @@ def outcome(operation):
     return {"operation": operation, "success": True, "transaction": "0x" + operation.encode().hex()}
 
 
-def preview(position=POSITION_EMPTY):
-    return {"action": "x", "executed": False, "position_before": position, "first_step": {}}
+def preview(position=POSITION_EMPTY, nonce=7, gas_price=2 * 10**9):
+    first_step = {
+        "operation": {"kind": "supply", "amount": {"amount": "100000"}},
+        "to": "0x94e7a5dcbe816e498b89ab752661904e2f56c485",
+        "nonce": nonce,
+        "gas": 210_000,
+        "gas_price": gas_price,
+    }
+    return {
+        "action": "x",
+        "executed": False,
+        "position_before": position,
+        "first_step": first_step,
+    }
+
+
+# The phrase the default supply preview prints, as a person would copy it from it.
+PHRASE = f"{REQUEST_ONLY_PHRASE} {writes.preview_digest(preview())}"
 
 
 def executed(operations, position, completed=True):
@@ -312,11 +334,19 @@ def test_without_execute_it_only_previews_and_signs_nothing(wallet, tmp_path):
     assert code == 0 and almanak.sent == [] and len(almanak.commands) == 1
     assert "THIS SPENDS REAL FUNDS ON MAINNET" in said
     assert f'--execute --confirm "{PHRASE}"' in said and "nothing was signed" in said
+    # The phrase cannot be written from the request: it ends with the preview's digest.
+    assert PHRASE != REQUEST_ONLY_PHRASE and len(PHRASE.rsplit(" ", 1)[1]) == 8
     assert json.loads((output / "writes.json").read_text())["verdict"] == "preview only"
 
 
 def test_execute_without_the_confirmation_signs_nothing(wallet, tmp_path):
-    for changes, ask in (({}, None), ({"confirm": "yes"}, None), ({}, lambda prompt: "y")):
+    for changes, ask in (
+        ({}, None),
+        ({"confirm": "yes"}, None),
+        ({}, lambda prompt: "y"),
+        ({"confirm": REQUEST_ONLY_PHRASE}, None),
+        ({}, lambda prompt: REQUEST_ONLY_PHRASE),
+    ):
         almanak = round_trip()
         request = request_for(wallet, execute=True, **changes)
         code, said, _ = check(request, SPEND, almanak, tmp_path, ask=ask)
@@ -330,11 +360,49 @@ def test_a_confirmed_round_trip_previews_supplies_and_withdraws_in_order(wallet,
     assert code == 0 and "round trip completed" in said
     steps = [(command[1], "--execute" in command) for command in almanak.commands]
     assert steps == [("supply", False), ("supply", True), ("withdraw", False), ("withdraw", True)]
-    # A preview is bounded; an executing command is never timed out, so never killed.
+    # A preview is bounded; an executing command has no time limit.
     assert almanak.timeouts == [cli.READ_TIMEOUT_SECONDS, None, cli.READ_TIMEOUT_SECONDS, None]
     summary = (output / "summary.md").read_text()
     for operation in ("approve", "supply", "withdraw"):
         assert f"{operation} 0x{operation.encode().hex()} (succeeded)" in summary
+
+
+def test_a_phrase_known_from_the_request_alone_signs_nothing(wallet, tmp_path):
+    """Without the preview's digest, `--confirm` in the first invocation is refused."""
+    almanak = round_trip()
+    request = request_for(wallet, execute=True, confirm=REQUEST_ONLY_PHRASE)
+    code, said, output = check(request, SPEND, almanak, tmp_path)
+    assert code == 2 and almanak.sent == [] and "Not confirmed" in said
+    assert len(almanak.commands) == 1
+    # The refusal follows the preview it printed, and names that preview's phrase.
+    assert f'"{PHRASE}"' in said and '"first_step"' in said
+    assert json.loads((output / "writes.json").read_text())["verdict"].startswith("not confirmed")
+
+
+def test_a_phrase_from_a_preview_that_moved_signs_nothing(wallet, tmp_path):
+    """The operator read one preview; a run whose preview plans otherwise needs a new look."""
+    request = request_for(wallet, execute=True, confirm=PHRASE)
+    # Another transaction moved the nonce; the position reads otherwise, still empty.
+    for moved in (preview(nonce=8), preview(POSITION_EMPTY | {"collateral": False})):
+        almanak = round_trip(supply_preview=moved)
+        code, said, _ = check(request, SPEND, almanak, tmp_path)
+        assert code == 2 and almanak.sent == [] and "Not confirmed" in said, moved
+        assert writes.confirmation_phrase(request, moved) in said
+    # Gas moves every block; a preview that differs only in its gas price still matches.
+    almanak = round_trip(supply_preview=preview(gas_price=9 * 10**9))
+    code, _, _ = check(request, SPEND, almanak, tmp_path)
+    assert code == 0 and almanak.sent == ["supply", "withdraw"]
+
+
+def test_the_phrase_a_preview_only_run_prints_confirms_the_next_run(wallet, tmp_path):
+    """The two-step flow: preview, read, then execute with the phrase printed."""
+    code, said, _ = check(request_for(wallet), SPEND, round_trip(), tmp_path)
+    assert code == 0
+    printed = said.split('--execute --confirm "', 1)[1].split('"', 1)[0]
+    almanak = round_trip()
+    request = request_for(wallet, execute=True, confirm=printed)
+    code, _, _ = check(request, SPEND, almanak, tmp_path)
+    assert code == 0 and almanak.sent == ["supply", "withdraw"]
 
 
 def test_a_typed_confirmation_at_a_terminal_is_accepted(wallet, tmp_path):
@@ -573,3 +641,123 @@ def test_the_help_carries_the_warning_and_requires_nothing_by_itself(capsys):
     with pytest.raises(SystemExit):
         entry.main(["writes", "--output", "x", "--amount", "0.1"])
     assert writes.terminal_prompt() in (None, input)
+
+
+# A real child process: what a stopping signal does to an executing command
+
+# Stands in for `almanak ax`: answers a preview at once; an executing command traps
+# SIGINT, SIGTERM and SIGHUP as `almanak ax` does, prints a `steps_sent` line after the
+# signal arrives, and only then ends. It sleeps past `subprocess.run`'s quarter second
+# grace first, so a runner that killed it would lose that line.
+FAKE_AX = """
+import json, os, signal, sys, time
+from pathlib import Path
+
+if "--execute" not in sys.argv:
+    print(json.dumps(json.loads(os.environ["FAKE_AX_PREVIEW"])))
+    sys.exit(0)
+received = []
+for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(number, lambda signum, frame: received.append(signum))
+print(json.dumps({"event": "planning"}), file=sys.stderr, flush=True)
+Path(os.environ["FAKE_AX_READY"]).write_text(str(os.getpid()))
+deadline = time.monotonic() + 30
+while not received and time.monotonic() < deadline:
+    time.sleep(0.01)
+time.sleep(0.6)
+sent = {"operation": "approve", "success": True, "transaction": "0xa11"}
+unresolved = {"operation": "supply", "transaction": "0x5b1"}
+event = {"event": "steps_sent", "outcomes": [sent], "unresolved": unresolved}
+print(json.dumps({**event, "signal": received[0] if received else None}), file=sys.stderr)
+sys.exit(128 + received[0] if received else 3)
+"""
+
+
+@pytest.fixture
+def fake_ax(tmp_path, monkeypatch):
+    """A runner over the fake command, and a sender of a signal to this process once
+    the executing command is waiting."""
+    script = tmp_path / "fake_ax.py"
+    script.write_text(FAKE_AX)
+    ready = tmp_path / "ready"
+    monkeypatch.setenv("FAKE_AX_READY", str(ready))
+    monkeypatch.setenv("FAKE_AX_PREVIEW", json.dumps(preview()))
+
+    def signal_when_ready(number):
+        def send():
+            deadline = time.monotonic() + 30
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            os.kill(os.getpid(), number)
+
+        sender = threading.Thread(target=send, daemon=True)
+        sender.start()
+        return sender
+
+    run = cli.runner((sys.executable, str(script)), tmp_path)
+    return run, signal_when_ready
+
+
+def test_ctrl_c_waits_for_an_executing_command_and_keeps_what_it_printed(fake_ax):
+    """The child is sent SIGINT, not SIGKILL, and its `steps_sent` line is not lost."""
+    run, signal_when_ready = fake_ax
+    sender = signal_when_ready(signal.SIGINT)
+    with pytest.raises(cli.CommandStopped) as stopped:
+        run(("ax", "supply", "--execute"), None)
+    sender.join()
+    invocation = stopped.value.invocation
+    assert isinstance(stopped.value.error, KeyboardInterrupt)
+    assert invocation.stopped_by == "SIGINT"
+    # Ended on its own after the signal, as `almanak ax` does; never killed (-9).
+    assert invocation.exit_code == 128 + signal.SIGINT
+    assert '"event": "planning"' in invocation.stderr
+    sent = invocation.event("steps_sent")
+    assert sent is not None and sent["signal"] == signal.SIGINT
+    assert sent["outcomes"][0]["transaction"] == "0xa11"
+
+
+def test_a_preview_keeps_its_time_limit(fake_ax):
+    run, _ = fake_ax
+    invocation = run(("ax", "supply"))
+    assert invocation.exit_code == 0 and invocation.output() == preview()
+
+
+@pytest.mark.parametrize(
+    ("number", "error"),
+    [
+        (signal.SIGINT, KeyboardInterrupt),
+        (signal.SIGTERM, cli.Terminated),
+        (signal.SIGHUP, cli.Terminated),
+    ],
+)
+def test_a_stopped_supply_is_in_the_report_with_its_sent_steps(
+    wallet, tmp_path, fake_ax, number, error
+):
+    """Ctrl-C, SIGTERM or SIGHUP during the supply: the check signals the command, waits
+    for it, and writes a report that keeps the hashes it printed."""
+    run, signal_when_ready = fake_ax
+    request = request_for(wallet, execute=True, confirm=PHRASE)
+    output = tmp_path / "report"
+    said = []
+    previous = signal.getsignal(number)
+    sender = signal_when_ready(number)
+    with pytest.raises(error) as raised:
+        writes.run_writes(request, SPEND, run, output, say=said.append)
+    sender.join()
+    if error is cli.Terminated:
+        assert raised.value.code == 128 + number
+    # The handlers are put back once the check ends.
+    assert signal.getsignal(number) == previous
+    report = json.loads((output / "writes.json").read_text())
+    supply = report["steps"][-1]
+    assert [step["step"] for step in report["steps"]] == ["supply preview", "supply"]
+    assert supply["stopped_by"] == signal.Signals(number).name
+    assert supply["exit_code"] == 128 + number
+    assert '"event": "steps_sent"' in supply["stderr"]
+    assert report["verdict"].startswith("interrupted while running `")
+    assert "after signing began" in report["verdict"]
+    summary = (output / "summary.md").read_text()
+    assert "supply: approve 0xa11 (succeeded)" in summary
+    assert "supply: supply 0x5b1 (signed, unresolved" in summary
+    assert f"was stopped by {signal.Signals(number).name} and ended with exit" in summary
+    assert "none sent" not in summary

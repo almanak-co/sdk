@@ -11,11 +11,15 @@ The check never creates a wallet and never opens a keystore or a password file;
 `almanak ax` does the signing, with the wallet directory the operator names.
 """
 
+import hashlib
 import json
 import os
 import shlex
+import signal
 import sys
-from collections.abc import Callable, Mapping, Sequence
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,7 +27,7 @@ from typing import Any
 from almanak.caip import ChainId
 from almanak.gateway.providers import PUBLIC_RPC
 from almanak.models import address
-from scripts.live_qa.cli import Invocation, Run
+from scripts.live_qa.cli import CommandStopped, Invocation, Run, Terminated
 
 SPEND_ENV = "ALMANAK_QA_SPEND_REAL_FUNDS"
 # Set by hosted runners. The write check refuses under either, whatever else is set.
@@ -239,9 +243,34 @@ def gates(
     ]
 
 
-def confirmation_phrase(request: WriteRequest) -> str:
-    """What the person types or passes to approve this exact round trip."""
-    return f"supply {request.amount} {request.market} and withdraw"
+def preview_digest(preview: Mapping[str, Any]) -> str:
+    """Eight hex digits of SHA-256 over what the supply preview planned.
+
+    Taken over the first step's operation, contract and nonce and the position before
+    it: the parts that stay the same from one preview to the next while nothing has
+    changed for the wallet. Gas figures are left out, since they move every block.
+    A sent transaction moves the nonce, and a changed position moves the position.
+    """
+    first = preview.get("first_step")
+    first = first if isinstance(first, dict) else {}
+    planned_part = {
+        "operation": first.get("operation"),
+        "to": first.get("to"),
+        "nonce": first.get("nonce"),
+        "position_before": preview.get("position_before"),
+    }
+    canonical = json.dumps(planned_part, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()[:8]
+
+
+def confirmation_phrase(request: WriteRequest, preview: Mapping[str, Any]) -> str:
+    """What the person types or passes to approve this exact round trip.
+
+    It ends with the digest of the supply preview, so it cannot be written from the
+    request alone: it is learned from a run that printed a preview, and it confirms a
+    later run only while that run's preview plans the same supply.
+    """
+    return f"supply {request.amount} {request.market} and withdraw {preview_digest(preview)}"
 
 
 def action(request: WriteRequest, name: str, *, execute: bool) -> tuple[str, ...]:
@@ -271,13 +300,18 @@ class Step:
         return self.invocation.output() or {}
 
     def record(self) -> dict[str, Any]:
-        return {
+        record = {
             "step": self.name,
             "command": self.invocation.command,
             "exit_code": self.invocation.exit_code,
             "output": self.invocation.output(),
             "refusal": self.invocation.refusal(),
+            # Events, the `steps_sent` hashes of an interrupted step among them.
+            "stderr": self.invocation.stderr,
         }
+        if self.invocation.stopped_by is not None:
+            record["stopped_by"] = self.invocation.stopped_by
+        return record
 
 
 def planned(step: Step) -> bool:
@@ -358,13 +392,25 @@ class WriteCheck:
         # The command running now, and whether it signs; kept so that an interrupted
         # run's report can name a command that returned nothing.
         self.running: tuple[str, bool] | None = None
+        # The step a signal stopped: it ended after the signal and printed what it did.
+        self.stopped: Step | None = None
 
     def step(self, name: str, action_name: str, *, execute: bool) -> Step:
-        # An executing command waits for its transactions; it is never timed out or killed.
+        # An executing command has no time limit. On Ctrl-C, SIGTERM or SIGHUP the
+        # runner sends it the signal, waits for it to end and raises CommandStopped
+        # with all it printed; the step is recorded, then the signal goes on.
         arguments = action(self.request, action_name, execute=execute)
         self.running = (shlex.join(arguments), execute)
-        invocation = self.run(arguments, None) if execute else self.run(arguments)
+        try:
+            invocation = self.run(arguments, None) if execute else self.run(arguments)
+        except CommandStopped as stopped:
+            self.running = None
+            self.stopped = self.record_step(name, stopped.invocation)
+            raise stopped.error from None
         self.running = None
+        return self.record_step(name, invocation)
+
+    def record_step(self, name: str, invocation: Invocation) -> Step:
         step = Step(name, invocation)
         self.steps.append(step)
         self.say(f"\n$ {invocation.command}\n{invocation.stdout}{invocation.stderr}".rstrip())
@@ -377,13 +423,19 @@ class WriteCheck:
 
     def interrupted(self, error: BaseException) -> str:
         """The verdict of a run stopped by an exception, such as the operator's Ctrl-C."""
-        where = f" while running `{self.running[0]}`" if self.running else ""
+        if self.running:
+            where = f" while running `{self.running[0]}`"
+        elif self.stopped is not None:
+            where = f" while running `{self.stopped.invocation.command}`"
+        else:
+            where = ""
         verdict = f"interrupted{where} ({type(error).__name__})"
         if not self.signing_started():
             return f"{verdict}; nothing was signed"
         return (
             f"{verdict}, after signing began: transactions may have been sent, and the"
-            " outcome of an executing command that returned nothing is not known."
+            " outcome of an executing command that was stopped is not known beyond what"
+            " it printed."
             " THE SUPPLIED AMOUNT MAY STILL BE IN THE MARKET. Do not run this again: read"
             " the steps above, resolve a kept record with `almanak ax recover`, then read"
             " the position"
@@ -468,13 +520,30 @@ class WriteCheck:
         return None
 
 
+def step_outcomes(step: Step) -> Iterator[dict[str, Any]]:
+    """A step's outcomes: from its result, or else from its `steps_sent` event, which
+    `almanak ax` prints on standard error when it stops after sending."""
+    if "outcomes" in step.output:
+        yield from step.output["outcomes"]
+        return
+    yield from (step.invocation.event("steps_sent") or {}).get("outcomes", ())
+
+
 def transactions(steps: Sequence[Step]) -> list[str]:
-    return [
+    lines = [
         f"{step.name}: {outcome.get('operation')} {outcome.get('transaction')}"
         f" ({'succeeded' if outcome.get('success') else 'did not succeed'})"
         for step in steps
-        for outcome in step.output.get("outcomes", ())
+        for outcome in step_outcomes(step)
     ]
+    for step in steps:
+        pending = (step.invocation.event("steps_sent") or {}).get("unresolved")
+        if isinstance(pending, dict):
+            lines.append(
+                f"{step.name}: {pending.get('operation')} {pending.get('transaction')}"
+                " (signed, unresolved: it may or may not have been sent)"
+            )
+    return lines
 
 
 def transaction_lines(check: WriteCheck) -> list[str]:
@@ -484,6 +553,13 @@ def transaction_lines(check: WriteCheck) -> list[str]:
     sent a transaction, so "none sent" is said only when no command signed.
     """
     lines = transactions(check.steps)
+    stopped = check.stopped
+    if stopped is not None and "--execute" in stopped.invocation.arguments:
+        lines.append(
+            f"`{stopped.invocation.command}` was stopped by {stopped.invocation.stopped_by}"
+            f" and ended with exit {stopped.invocation.exit_code}: whether it sent a"
+            " transaction is known only from what it printed, which writes.json keeps"
+        )
     if check.running is not None and check.running[1]:
         lines.append(
             f"`{check.running[0]}` was interrupted before it returned: whether it sent a"
@@ -517,9 +593,11 @@ def write_report(directory: Path, request: WriteRequest, check: WriteCheck, verd
     (directory / "summary.md").write_text("\n".join(lines) + "\n")
 
 
-def confirmed(request: WriteRequest, ask: Callable[[str], str] | None) -> bool:
-    """The exact phrase, passed with --confirm or typed at a terminal."""
-    phrase = confirmation_phrase(request)
+def confirmed(
+    request: WriteRequest, preview: Mapping[str, Any], ask: Callable[[str], str] | None
+) -> bool:
+    """The exact phrase of this run's preview, passed with --confirm or typed at a terminal."""
+    phrase = confirmation_phrase(request, preview)
     if request.confirm is not None:
         return request.confirm == phrase
     if ask is None:
@@ -551,14 +629,42 @@ def run_writes(
     say(WARNING)
     check = WriteCheck(request, run, say)
     try:
-        return finish(request, check, output, ask, say)
+        with terminations_raise():
+            return finish(request, check, output, ask, say)
     except BaseException as error:
-        # Ctrl-C or a crash after a transaction was sent must not lose its record: the
-        # steps already returned, and the command that was running, go into the report.
+        # Ctrl-C, SIGTERM, SIGHUP or a crash after a transaction was sent must not lose
+        # its record: the steps already returned, a stopped step with all it printed,
+        # and the command that was running, go into the report.
         verdict = check.interrupted(error)
         write_report(output, request, check, verdict)
         say(f"\n{verdict}\nReport: {output}")
         raise
+
+
+TERMINATIONS = (signal.SIGTERM, signal.SIGHUP)
+
+
+@contextmanager
+def terminations_raise() -> Iterator[None]:
+    """Turn SIGTERM and SIGHUP into `Terminated`, as Ctrl-C is a KeyboardInterrupt.
+
+    By default either ends the process at once, with no report and with the running
+    command left to the same fate. Raised instead, they reach the runner, which sends
+    the signal on to the command and waits for it, and then the report.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def raise_terminated(signum: int, frame: object) -> None:
+        raise Terminated(signum)
+
+    previous = {number: signal.signal(number, raise_terminated) for number in TERMINATIONS}
+    try:
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def finish(
@@ -570,11 +676,14 @@ def finish(
 ) -> int:
     """Preview, confirm and run the round trip, then write the report."""
     problem = check.preview()
+    shown = check.steps[0].output if check.steps else {}
     if problem is None and request.execute:
-        if not confirmed(request, ask):
+        if not confirmed(request, shown, ask):
             say(
-                "Not confirmed; nothing was signed. To approve this round trip pass"
-                f' --confirm "{confirmation_phrase(request)}".'
+                "Not confirmed; nothing was signed. The phrase of this preview is"
+                f' "{confirmation_phrase(request, shown)}"; read the preview above, then'
+                " pass it with --confirm in a new run. It confirms that run only while its"
+                " preview plans the same supply."
             )
             write_report(output, request, check, "not confirmed; nothing was signed")
             return 2
@@ -582,7 +691,10 @@ def finish(
     elif problem is None:
         say(
             "\nPreview only; nothing was signed. Show this preview to the person paying,"
-            f' then run again with --execute --confirm "{confirmation_phrase(request)}".'
+            " then run again with --execute --confirm"
+            f' "{confirmation_phrase(request, shown)}". The phrase ends with a digest of'
+            " this preview; it confirms the later run only while that run's preview plans"
+            " the same supply, from the same nonce and position."
         )
     verdict = problem or ("round trip completed" if request.execute else "preview only")
     write_report(output, request, check, verdict)
