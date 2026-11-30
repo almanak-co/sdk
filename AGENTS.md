@@ -1478,7 +1478,9 @@ independently.
 - Hosted CI (`pr.yml`, `release_candidate.yml`, `release_tag.yml`) runs lint,
   types, CLI smoke checks and the docs build. Nothing runs these gates on a
   push to `main`. A skipped case is not a pass, and a green hosted run is not
-  full QA.
+  full QA. `live_public_reads.yml` is dispatched by hand only: it runs the
+  free live read checks against public endpoints, no other workflow calls it,
+  and it gates no merge or release.
 - A pull request runs only the test modules it added or modified
   (`make test-changed`), with `--skip-missing-evidence`, in one job on a
   standard runner. A changed conftest or support module selects nothing. The
@@ -1507,6 +1509,27 @@ independently.
 - The daily QA bench derives required coverage from connector declarations.
   Missing proofs, skipped required tests and unavailable providers never
   produce a green run. See `docs/qa.md`.
+- Proposed, not accepted: live mainnet checks are opt-in (`scripts/live_qa`, `docs/qa.md`). They
+  never run in default pytest, `make test`, `make check` or any pull request
+  or release workflow, and their result never gates a merge. `tests/live`
+  runs only with `--live-public`. A case a public endpoint did not answer
+  is blocked: not a pass and not an SDK finding.
+- Proposed, not accepted: the live write check spends real funds and refuses
+  to start without `ALMANAK_QA_SPEND_REAL_FUNDS=1`, an operator-supplied wallet
+  directory and both fee ceilings. It reads no balance: the operator funds the
+  wallet with the asset and with gas for the supply and the withdrawal. It
+  previews first and executes only on the preview's confirmation phrase, typed
+  at a terminal or passed with `--confirm`. The phrase ends with a digest of
+  the supply preview's operation, contract, nonce and position, so it is
+  learned from a run that printed a preview, and a later run accepts it only
+  while its own preview has the same digest. Passing it is the operator's
+  approval of that round trip, given before that run's own preview is shown.
+  The digest is a check of the script, not a secret: a caller who reads the
+  chain and the code can compute it. An executing command has no time limit;
+  Ctrl-C, SIGTERM or SIGHUP is sent on to it, the check waits for it to end
+  and keeps what it printed in the report.
+  It uses tiny amounts in reviewed markets. No shared wallet or key exists in the
+  repository, and no workflow or schedule runs it.
 - Distinguish component tests from actual process and fork recovery evidence.
   Run the narrowest meaningful checks. Documentation changes need link and
   diff checks.
