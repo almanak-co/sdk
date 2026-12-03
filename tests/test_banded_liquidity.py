@@ -9,7 +9,13 @@ import pytest
 from eth_abi import decode, encode
 
 from almanak.caip import AssetId
-from almanak.connectors.concentrated_math import amounts, sqrt_at_tick
+from almanak.connectors.concentrated_math import (
+    amount_delta,
+    amounts,
+    liquidity_for,
+    next_price,
+    sqrt_at_tick,
+)
 from almanak.connectors.uniswap_v3 import abi, liquidity_permissions, planning, receipts
 from almanak.connectors.uniswap_v3.api import Actions
 from almanak.connectors.uniswap_v3.authority import admit, declared
@@ -25,6 +31,7 @@ from almanak.connectors.v3_pool_author_inputs import (
     width_from_bps,
 )
 from almanak.connectors.v3_pool_domain import TickBand
+from almanak.connectors.v3_pool_observations import rebalance_amount
 from almanak.dex_intents import OpenLiquidity, TickBounds
 from almanak.gateway.ethereum import DataError
 from almanak.gateway.roles_conditions import signed_at_least, signed_at_most
@@ -445,6 +452,40 @@ def test_rebalance_quote_swaps_the_surplus_side():
     assert result["rebalance_quote"].amount_in.asset == owned.target.assets[1]
     assert 0 < result["rebalance_quote"].amount_in.amount < owned.inventory1.amount
     assert "entry_quote" not in result
+
+
+def test_rebalance_sizes_against_the_price_its_own_swap_leaves():
+    """A one-spacing band cannot be balanced at the pre-swap spot.
+
+    The swap moves the price, and across one tick spacing the ratio the position
+    consumes turns enough that a constant-spot input leaves the full-inventory
+    mint to spend only its limiting side: about half the bought asset stays idle.
+    """
+    config = band_parameters(lower=ALIGNED, upper=ALIGNED + SPACING, width=SPACING)
+    target = config.target("position")
+    owned = owned_for(config, 0, 100 * 10**18)
+    liquidity = 3 * 10**19
+    tick = ALIGNED + SPACING // 2
+    observed_pool = SimpleNamespace(
+        sqrt_price_x96=sqrt_at_tick(tick), tick=tick, liquidity=liquidity
+    )
+    rebalance = rebalance_amount(owned, observed_pool)
+    assert rebalance.asset == target.assets[1]
+    assert 0 < rebalance.amount < owned.inventory1.amount // 2
+
+    # Simulate the swap at the pool's liquidity, then the mint built from the
+    # whole post-swap inventory: both sides are spent, not just the limiting one.
+    after = rebalance.amount * (1_000_000 - target.pool.fee) // 1_000_000
+    moved = next_price(observed_pool.sqrt_price_x96, liquidity, after, False)
+    held0 = amount_delta(observed_pool.sqrt_price_x96, moved, liquidity, True, up=False)
+    held1 = owned.inventory1.amount - rebalance.amount
+    selected = target.band.centered(tick, target.pool.tick_spacing)
+    lower, upper = sqrt_at_tick(selected.lower), sqrt_at_tick(selected.upper)
+    consumed0, consumed1 = amounts(
+        liquidity_for(held0, held1, moved, lower, upper), moved, lower, upper
+    )
+    assert consumed0 >= held0 * 99 // 100
+    assert consumed1 >= held1 * 99 // 100
 
 
 def test_actions_swap_follows_the_rebalance_quote():
