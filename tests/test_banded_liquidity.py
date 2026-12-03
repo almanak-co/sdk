@@ -592,3 +592,43 @@ def test_v4_fork_assertions_accept_mint_and_burn_cycles_inside_the_band():
     outside = TickRange(lower=BAND["upper"] - 500, upper=BAND["upper"] + 500)
     with pytest.raises(ValueError):
         checks.assert_band_liquidity(target, [outcome("mint", selected=outside)] + cycle[1:])
+
+
+# A live entry balanced its maxima at the decision price and minted after an external
+# seller moved the pool one tick lower. These two prices are the on-chain records.
+DECIDED_PRICE = 758837565094899616035282352813
+PLANNED_PRICE = 758446231799964851313789758120
+LIVE_MAXIMA = (288473144266061165, 273470566138535492806)
+
+
+def test_banded_mint_after_a_one_sided_move_deploys_only_its_decided_share():
+    lower, upper = sqrt_at_tick(45100), sqrt_at_tick(45200)
+    planned = liquidity_for(*LIVE_MAXIMA, DECIDED_PRICE, lower, upper)
+    executed = liquidity_for(*LIVE_MAXIMA, PLANNED_PRICE, lower, upper)
+    assert executed == 2917710056844284890652  # NFT 7861237's minted liquidity
+    assert executed * 10000 // planned == 4657  # 46.57% of what the inventory buys
+
+
+def decision_state(config, price):
+    target = config.target("position")
+    observed = SimpleNamespace(target=target, pool=SimpleNamespace(sqrt_price_x96=price))
+    return SimpleNamespace(
+        capabilities=declared(config),
+        decision=SimpleNamespace(observations=[observed]),
+    )
+
+
+def test_planner_refuses_a_banded_mint_that_a_late_move_shrinks():
+    config = band_parameters(lower=45100, upper=45200, width=100)
+    selected = TickRange(lower=45100, upper=45200)
+    owned = owned_for(config, *LIVE_MAXIMA)
+    intent = open_intent(config, owned, selected)
+    state = decision_state(config, DECIDED_PRICE)
+    moved = before_for(config, owned)
+    moved.pool = SimpleNamespace(sqrt_price_x96=PLANNED_PRICE, tick=45181)
+    with pytest.raises(ValueError, match="bps"):
+        planning.operation(config, state, intent, moved)
+    unmoved = before_for(config, owned)
+    unmoved.pool = SimpleNamespace(sqrt_price_x96=DECIDED_PRICE, tick=45191)
+    operation = planning.operation(config, state, intent, unmoved)
+    assert operation.kind == "mint"

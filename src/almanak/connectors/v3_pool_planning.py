@@ -130,6 +130,34 @@ class Planner:
         liquidity = liquidity_for(
             intent.maximum0.amount, intent.maximum1.amount, price, lower, upper
         )
+        # The maxima are balanced at the decision price (v3_pool_authoring.addition),
+        # while this liquidity is computed at the planning price. A move between the
+        # two shrinks what the same inventory buys, and nothing used to compare it
+        # with the plan: a live entry balanced at tick 45191 minted at 45181, after an
+        # external seller, and deployed 46.6% of the planned liquidity. An adopting
+        # allocation prices both at the decided price, so this never fires there.
+        decided = next(
+            (
+                seen
+                for seen in getattr(getattr(state, "decision", None), "observations", ())
+                if seen.target == intent.target
+            ),
+            None,
+        )
+        if decided is not None:
+            planned = liquidity_for(
+                intent.maximum0.amount,
+                intent.maximum1.amount,
+                decided.pool.sqrt_price_x96,
+                lower,
+                upper,
+            )
+            tolerance = config.allocation(intent.target.allocation).slippage_bps
+            if liquidity * 10000 < planned * (10000 - tolerance):
+                raise ValueError(
+                    "price moved since the inventory was sized: the plan deploys "
+                    f"{liquidity * 10000 // planned} bps of it"
+                )
         # Floors hold across the price window that price_movement admits until signing,
         # so a mint the gate accepts cannot revert on the position manager's slippage check.
         *minimums, minimum_liquidity = addition_minimums(
