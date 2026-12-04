@@ -9,6 +9,7 @@ import pytest
 from eth_abi import decode, encode
 
 from almanak.caip import AssetId
+from almanak.connectors.composition import connector_for
 from almanak.connectors.concentrated_math import (
     amount_delta,
     amounts,
@@ -36,6 +37,7 @@ from almanak.dex_intents import OpenLiquidity, TickBounds
 from almanak.gateway.ethereum import DataError
 from almanak.gateway.roles_conditions import signed_at_least, signed_at_most
 from almanak.models import AssetAmount, Block
+from almanak.runtime import REPLAN_ATTEMPTS, Runtime
 from tests.uniswap_v3_support import captured_rows, parameters
 
 ROW = captured_rows()[0]
@@ -618,17 +620,104 @@ def decision_state(config, price):
     )
 
 
-def test_planner_refuses_a_banded_mint_that_a_late_move_shrinks():
+def banded_live_entry():
     config = band_parameters(lower=45100, upper=45200, width=100)
     selected = TickRange(lower=45100, upper=45200)
     owned = owned_for(config, *LIVE_MAXIMA)
-    intent = open_intent(config, owned, selected)
+    return config, owned, open_intent(config, owned, selected)
+
+
+def test_planner_refuses_a_banded_mint_below_the_deployment_floor():
+    config, owned, intent = banded_live_entry()
     state = decision_state(config, DECIDED_PRICE)
     moved = before_for(config, owned)
     moved.pool = SimpleNamespace(sqrt_price_x96=PLANNED_PRICE, tick=45181)
-    with pytest.raises(ValueError, match="bps"):
+    with pytest.raises(DataError, match="4657 bps") as error:
         planning.operation(config, state, intent, moved)
+    # A market refusal the runtime retries, never a plain ValueError the gateway turns
+    # into invalid_request and the coordinator stops on.
+    assert error.value.kind == "deploy_floor"
+    assert "5000 bps floor" in str(error.value)
+
+
+def test_planner_mints_a_banded_entry_that_clears_the_deployment_floor():
+    config, owned, intent = banded_live_entry()
+    state = decision_state(config, DECIDED_PRICE)
+    # A move that still deploys 5881 bps of the planned inventory (tick 45185).
+    moved = before_for(config, owned)
+    moved.pool = SimpleNamespace(sqrt_price_x96=sqrt_at_tick(45185), tick=45185)
+    operation = planning.operation(config, state, intent, moved)
+    assert operation.kind == "mint"
     unmoved = before_for(config, owned)
     unmoved.pool = SimpleNamespace(sqrt_price_x96=DECIDED_PRICE, tick=45191)
-    operation = planning.operation(config, state, intent, unmoved)
-    assert operation.kind == "mint"
+    assert planning.operation(config, state, intent, unmoved).kind == "mint"
+
+
+class RefusedState:
+    """The checkpoint fields one preparation tick reads, without a sandboxed strategy."""
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+    def model_copy(self, update=None):
+        clone = RefusedState(**self.__dict__)
+        clone.__dict__.update(update or {})
+        return clone
+
+
+class RefusedJournal:
+    def __init__(self, state):
+        self.state = state
+
+    def load(self):
+        return self.state
+
+    def update(self, change):
+        self.state = change(self.state)
+        return self.state
+
+
+def test_a_deploy_floor_refusal_is_dropped_and_never_stops_the_coordinator(capsys):
+    config, _, intent = banded_live_entry()
+    refusal = (
+        "price moved since the inventory was sized: the plan deploys 4657 bps of it,"
+        " below the 5000 bps floor"
+    )
+
+    def prepare(state, intent):
+        raise DataError("deploy_floor", refusal)
+
+    deciding = RefusedState(
+        config=config,
+        work=(),
+        integrity_error=None,
+        delivered=0,
+        outcomes=(),
+        mode="running",
+        initialized=True,
+        plan=None,
+        pending=None,
+        decision=SimpleNamespace(intent=intent, observations=()),
+    )
+    journal = RefusedJournal(deciding)
+    runtime = object.__new__(Runtime)
+    runtime.connector = connector_for(config)
+    runtime.journal = journal
+    runtime.gateway = SimpleNamespace(chain=None, prepare=prepare)
+    runtime.closed = False
+    runtime.fault = lambda *args: None
+    # Several times past the market re-plan cap: a running strategy must keep deciding.
+    for _ in range(REPLAN_ATTEMPTS * 3):
+        journal.state = deciding
+        assert runtime.tick() is False
+        # The decision is discarded, so the next due evaluation prices a fresh entry.
+        assert journal.load().decision is None and journal.load().plan is None
+        # The refusal never consumes the market re-plan budget that stops a coordinator.
+        assert runtime.replanning().attempts == {}
+    lines = [
+        json.loads(line)
+        for line in capsys.readouterr().err.splitlines()
+        if line.startswith('{"event": "deploy_floor_refused"')
+    ]
+    assert [line["kind"] for line in lines] == ["deploy_floor"] * (REPLAN_ATTEMPTS * 3)
+    assert all(line["retry"] == "next_decision" for line in lines)

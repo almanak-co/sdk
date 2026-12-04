@@ -21,7 +21,16 @@ from almanak.dex_intents import (
     RevokeExchange,
     SwapExactInput,
 )
+from almanak.gateway.ethereum import DataError
 from almanak.models import AssetAmount
+
+# The least share of the decision-time planned liquidity an addition must deploy. A move
+# between the decision observation and the planning observation shrinks what the same
+# maxima buy; below this floor the entry is not worth doing and is refused so a later
+# decision prices a fresh one. It is deliberately far above `slippage_bps`: a ten-tick
+# drift that still deploys 66-76% is an ordinary banded entry, while a mint that would
+# revert on its own slippage check is already refused as `price_movement`.
+DEPLOY_FLOOR_BPS = 5000
 
 
 def concrete_range(target, *, position=None, requested=None):
@@ -132,10 +141,10 @@ class Planner:
         )
         # The maxima are balanced at the decision price (v3_pool_authoring.addition),
         # while this liquidity is computed at the planning price. A move between the
-        # two shrinks what the same inventory buys, and nothing used to compare it
-        # with the plan: a live entry balanced at tick 45191 minted at 45181, after an
-        # external seller, and deployed 46.6% of the planned liquidity. An adopting
-        # allocation prices both at the decided price, so this never fires there.
+        # two shrinks what the same inventory buys: a live entry balanced at tick 45191
+        # minted at 45181, after an external seller, and deployed 46.57% of the planned
+        # liquidity. An adopting allocation prices both at the decided price, so this
+        # never fires there.
         decided = next(
             (
                 seen
@@ -152,11 +161,17 @@ class Planner:
                 lower,
                 upper,
             )
-            tolerance = config.allocation(intent.target.allocation).slippage_bps
-            if liquidity * 10000 < planned * (10000 - tolerance):
-                raise ValueError(
+            deploy_bps = liquidity * 10000 // planned if planned else 10000
+            if deploy_bps < DEPLOY_FLOOR_BPS:
+                # A DataError, not a plain ValueError: the gateway answers it with the
+                # refusal's kind (409), so the coordinator discards this decision and
+                # decides again instead of stopping on `invalid_request`. It is not
+                # counted against the market re-plan budget: a pool may stay below the
+                # floor as long as it likes and the strategy must keep deciding.
+                raise DataError(
+                    "deploy_floor",
                     "price moved since the inventory was sized: the plan deploys "
-                    f"{liquidity * 10000 // planned} bps of it"
+                    f"{deploy_bps} bps of it, below the {DEPLOY_FLOOR_BPS} bps floor",
                 )
         # Floors hold across the price window that price_movement admits until signing,
         # so a mint the gate accepts cannot revert on the position manager's slippage check.
