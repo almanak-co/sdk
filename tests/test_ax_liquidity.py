@@ -39,7 +39,7 @@ from almanak.connectors.concentrated_math import (
     liquidity_for,
     sqrt_at_tick,
 )
-from almanak.connectors.direct import ALLOCATION, ActionRequest
+from almanak.connectors.direct import ALLOCATION, ActionRequest, AlreadyComplete, NftNotHeld
 from almanak.connectors.v3_pool_position_request import PositionRequest, read_liquidity_position
 from almanak.connectors.v3_pool_positions import Position
 from almanak.connectors.v3_pool_reader import position_key
@@ -60,16 +60,20 @@ from almanak.models import ZERO_ADDRESS, AssetAmount
 from almanak.operator_deployment import refuse_adoption
 from almanak.state import Journal
 from almanak.strategy import StrategyDefinition
+from tests.read_at_support import read_at
 from tests.test_ax_swap import (
     CONNECTORS,
     OBSERVED,
     POOLS,
     WALLET,
+    Planned,
     SwapDesk,
     configuration,
     created,
+    performed,
     resolved,
     retained,
+    untouched,
 )
 
 pytestmark = pytest.mark.parametrize("connector", CONNECTORS)
@@ -427,6 +431,7 @@ def test_the_token_id_is_refused_by_name_when_it_is_not_the_wallets_position_her
 
     refused(f"{action} requires --token-id", {}, token_id=None)
     refused(f"position manager {market.contracts.position_manager} holds no NFT {TOKEN}", {})
+    refused(f"holds no NFT {TOKEN} at block {market.block.number}$", {})
     refused(
         f"NFT {TOKEN} belongs to {STRANGER}, not to the wallet {WALLET.address}",
         {TOKEN: held(market, owner=STRANGER)},
@@ -858,11 +863,12 @@ def test_an_emptied_position_builds_no_collection_and_no_close(connector, action
         v3_pool_direct.intent(config, (seen,), naming(action))
 
 
-def test_a_revocation_zeroes_each_allowance_and_refuses_when_there_is_none(connector):
+def test_a_revocation_zeroes_each_allowance_and_is_complete_when_there_is_none(connector):
     market = resolved(connector)
     config, state, bare = started(connector, market, request("revoke-exchange"))
-    with pytest.raises(ValueError, match="no allowance in either pool currency"):
+    with pytest.raises(AlreadyComplete) as done:
         v3_pool_direct.intent(config, (bare,), request("revoke-exchange"))
+    assert str(done.value) == NOTHING_TO_REVOKE
     target = config.target(ALLOCATION)
     spenders = (target.contracts.router, target.contracts.position_manager)
     left = {(0, spenders[1]): 5, (1, spenders[0]): 2**256 - 1}
@@ -959,7 +965,8 @@ def test_the_command_builds_the_deployment_through_the_connectors_resolver(conne
             return block if selector == "latest" else super().pin_block(selector)
 
     monkeypatch.setattr(
-        "almanak.gateway.ethereum.EthereumReader", lambda chain, endpoint: Head(market, rows, nfts)
+        "almanak.gateway.ethereum.EthereumReader",
+        lambda chain, endpoint, retry_budget=None: Head(market, rows, nfts),
     )
     wallet = {"account": WALLET.account, "address": WALLET.address}
     model = ax_actions.resolution(connector).MarketSelection
@@ -1124,7 +1131,7 @@ def test_the_position_read_is_an_observation_with_the_reads_own_transports(
     assert (args.product, args.ax_command, args.block) == (
         "ax-liquidity-position",
         "liquidity-position",
-        "finalized",
+        "latest",
     )
     stated = ax.parse_request(args)
     assert stated == PositionRequest(
@@ -1214,6 +1221,9 @@ def test_the_position_read_refuses_a_missing_nft_another_pool_and_another_chain(
     reader = manager(connector, market, {OTHER_TOKEN: elsewhere})
     with pytest.raises(ValueError, match=f"holds no NFT {TOKEN}"):
         read_liquidity_position(reader, connector, stated, market.block)
+    # The read itself knows no selector: it names the block and gives no retry hint.
+    with pytest.raises(NftNotHeld, match=f"holds no NFT {TOKEN} at block {market.block.number}$"):
+        read_liquidity_position(reader, connector, stated, market.block)
     with pytest.raises(ValueError, match=f"NFT {OTHER_TOKEN} is a position of another pool"):
         read_liquidity_position(reader, connector, replace_token(stated, OTHER_TOKEN), market.block)
     other = "eip155:1" if str(chain) != "eip155:1" else "eip155:8453"
@@ -1244,7 +1254,8 @@ def test_the_read_command_pins_its_block_and_passes_the_request_on(connector, mo
     monkeypatch.setattr(ax, "observation_reader", lambda args, chain: Reader())
     monkeypatch.setattr(ax, "read_liquidity_position", read)
     args = position_arguments(connector, "--block", "latest")
-    assert ax.liquidity_position(args) == {"product": "liquidity_position"}
+    stated = read_at(monkeypatch, "latest", market.block)
+    assert ax.liquidity_position(args) == {"product": "liquidity_position", "read_at": stated}
     assert (seen["selector"], seen["connector"], seen["block"]) == (
         "latest",
         connector,
@@ -1618,6 +1629,64 @@ def liquidity_desk(connector, tmp_path, stated, chain=None, wallets=(9000, 9000)
     return market, LiquidityDesk(tmp_path, config, build)
 
 
+NOTHING_TO_REVOKE = (
+    "nothing to revoke: the wallet has given the pool's router and position manager no "
+    "allowance in either pool currency"
+)
+
+
+def revoking_desk(connector, tmp_path, allowed=None):
+    """A revocation deployment over a wallet that left the pool's contracts `allowed`."""
+    market = resolved(connector)
+    config = deployed(connector, market, request("revoke-exchange"))
+
+    def build(owned):
+        return observation(connector, config, owned, market, allowed=allowed)
+
+    return LiquidityDesk(tmp_path, config, build)
+
+
+@pytest.mark.parametrize("execute", [False, True])
+def test_a_revocation_with_nothing_to_clear_completes_without_a_step(
+    connector, tmp_path, monkeypatch, execute
+):
+    desk = revoking_desk(connector, tmp_path)
+    result = performed(monkeypatch, desk, request("revoke-exchange"), execute=execute)
+    assert result == {
+        "action": "revoke-exchange",
+        "executed": False,
+        "completed": True,
+        "position_before": direct.binding(connector).position(desk.store.load()),
+        "note": NOTHING_TO_REVOKE,
+    }
+    assert result["position_before"]["allowances"] == []
+    # Nothing was admitted, so nothing can be planned, signed or left in a record.
+    assert untouched(desk)
+
+
+@pytest.mark.parametrize("execute", [False, True])
+def test_a_revocation_of_a_standing_allowance_is_still_admitted_and_planned(
+    connector, tmp_path, monkeypatch, execute
+):
+    market = resolved(connector)
+    target = deployed(connector, market, request("revoke-exchange")).target(ALLOCATION)
+    # One base unit of one currency to one spender is enough to revoke.
+    desk = revoking_desk(connector, tmp_path, allowed={(1, target.contracts.router): 1})
+    with pytest.raises(Planned):
+        performed(monkeypatch, desk, request("revoke-exchange"), execute=execute)
+    assert desk.store.load().decision.intent.kind == "revoke_exchange"
+
+
+def test_only_a_revocation_is_ever_already_complete(connector):
+    """Every other refusal of the family's liquidity commands stays a refusal."""
+    market = resolved(connector)
+    emptied = held(market, liquidity=0)
+    config, _, seen = on_position(connector, market, "increase-liquidity", emptied)
+    with pytest.raises(ValueError, match="holds no liquidity") as refused:
+        v3_pool_direct.intent(config, (seen,), naming("close-liquidity"))
+    assert not isinstance(refused.value, AlreadyComplete)
+
+
 def test_the_gateway_admits_an_open_over_the_inventory_it_adopted_itself(connector, tmp_path):
     market = resolved(connector)
     _, desk = liquidity_desk(connector, tmp_path, opening(market))
@@ -1863,6 +1932,10 @@ def test_a_missing_nft_is_refused_by_name_through_the_read_gateway(connector, re
         missing = stated.model_copy(update={"token_id": OTHER_TOKEN})
         with pytest.raises(ValueError, match=f"holds no NFT {OTHER_TOKEN}"):
             read_liquidity_position(reader, connector, missing, block)
+        with pytest.raises(
+            NftNotHeld, match=f"holds no NFT {OTHER_TOKEN} at block {block.number}$"
+        ):
+            read_liquidity_position(reader, connector, missing, block)
         manager_address = market.contracts.position_manager
         with pytest.raises(Reverted) as revert:
             reader.call(
@@ -1874,3 +1947,89 @@ def test_a_missing_nft_is_refused_by_name_through_the_read_gateway(connector, re
                 outputs=("address",),
             )
         assert (revert.value.kind, revert.value.reverted, revert.value.data) == ("rpc", True, None)
+
+
+class Session:
+    """The transport of a read: a reader that pins the stated block for any selector."""
+
+    def __init__(self, reader, block, seen):
+        self.reader, self.block, self.seen = reader, block, seen
+
+    def __enter__(self):
+        self.reader.pin_block = self.pin_block
+        return self.reader
+
+    def __exit__(self, *exc):
+        return False
+
+    def pin_block(self, selector):
+        self.seen.append(selector)
+        return self.block
+
+
+def where(market):
+    """The flags that name the retained market's own chain and pool."""
+    return "--chain", str(market.pool.chain.chain_id), "--pool", market.pool.pool
+
+
+def missing_refusal(connector, monkeypatch, *block):
+    """The read's refusal of a token ID the position manager does not hold."""
+    market = resolved(connector)
+    seen: list = []
+    session = Session(manager(connector, market, {}), market.block, seen)
+    monkeypatch.setattr(ax, "observation_reader", lambda args, chain: session)
+    with pytest.raises(NftNotHeld) as refused:
+        ax.liquidity_position(position_arguments(connector, *where(market), *block))
+    return str(refused.value), seen, market
+
+
+def test_a_missing_nft_read_at_finalized_names_the_block_and_how_to_read_the_head(
+    connector, monkeypatch
+):
+    message, seen, market = missing_refusal(connector, monkeypatch, "--block", "finalized")
+    # The selector the caller stated is the first pin; the reader pins its number after.
+    assert seen[0] == "finalized"
+    assert f"holds no NFT {TOKEN} at block {market.block.number}; " in message
+    assert "'finalized' block, which can trail the head by minutes" in message
+    assert message.endswith("a position just opened is read with --block latest")
+
+
+@pytest.mark.parametrize("block", [(), ("--block", "latest"), ("--block", "25908472")])
+def test_a_missing_nft_read_at_the_head_or_a_number_gives_no_retry_hint(
+    connector, monkeypatch, block
+):
+    message, seen, market = missing_refusal(connector, monkeypatch, *block)
+    assert str(seen[0]) == (block[1] if block else "latest")
+    assert message.endswith(f"holds no NFT {TOKEN} at block {market.block.number}")
+    assert "finalized" not in message and "--block" not in message
+
+
+@pytest.mark.parametrize("action", liquidity.NFT_ACTIONS)
+def test_a_direct_action_refusing_a_missing_nft_never_names_a_selector(connector, action):
+    market = resolved(connector)
+    with pytest.raises(NftNotHeld) as refused:
+        deployed(connector, market, naming(action), {})
+    message = str(refused.value)
+    assert message.endswith(f"holds no NFT {TOKEN} at block {market.block.number}")
+    assert "finalized" not in message and "latest" not in message and "--block" not in message
+
+
+def test_a_missing_nft_stays_an_invalid_input_refusal():
+    from almanak import cli
+
+    assert issubclass(NftNotHeld, ValueError)
+    assert cli.error_document(NftNotHeld("holds no NFT 1 at block 2")) == {
+        "error": "invalid_input",
+        "message": "holds no NFT 1 at block 2",
+    }
+
+
+def test_another_pools_nft_read_at_finalized_gives_no_retry_hint(connector, monkeypatch):
+    market = resolved(connector)
+    elsewhere = held(market, key=position_key(market.pool)[1] + 1)
+    session = Session(manager(connector, market, {TOKEN: elsewhere}), market.block, [])
+    monkeypatch.setattr(ax, "observation_reader", lambda args, chain: session)
+    with pytest.raises(ValueError, match=f"NFT {TOKEN} is a position of another pool") as refused:
+        ax.liquidity_position(position_arguments(connector, *where(market)))
+    assert not isinstance(refused.value, NftNotHeld)
+    assert "--block latest" not in str(refused.value)

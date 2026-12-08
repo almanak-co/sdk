@@ -34,12 +34,13 @@ the manifest changes. `make qa-daily` runs it first.
 Use a new output directory for each invocation. Existing output is never reused
 as evidence for a new run. Plan mode performs no provider calls. Linux needs
 Anvil and working Bubblewrap/unprivileged namespaces. macOS uses sandbox-exec;
-Full QA runs locally with retained evidence. Hosted CI runs lint, types, the
-offline suite with evidence-dependent modules skipped, the CRAP gate over that
-reduced coverage scoped to the functions a pull request changed, the 87%
-statement coverage floor over the whole `src/` directory from that same reduced
-coverage, and CLI smoke
-checks on Linux and macOS; it does not run the full QA suite. The
+Full QA runs locally with retained evidence. On a pull request, hosted CI runs
+lint, types, only the test modules the pull request added or modified with
+evidence-dependent modules skipped, the CRAP gate for the functions it changed
+on the coverage of those modules alone, and CLI smoke checks on Linux and
+macOS. It runs neither the rest of the offline suite nor the 87% statement
+coverage floor, which `make test` and `make crap` cover locally; the whole
+offline suite runs hosted on release tags only. The
 `Fork Qualification` workflow (`.github/workflows/fork_qualification.yml`) runs
 the discovered fork lifecycle and, where the checked-out connectors declare
 production EOA support, the production rehearsal for named references on hosted
@@ -84,7 +85,12 @@ revisions. Backtest mode is an explicit field checked against the declared model
 not inferred from its revision label. Required support comes from the existing
 connector composition.
 Adding a supported chain, profile, action or model without a proof fails plan
-validation. Every discovered strategy needs a catalog mapping. Supplemental
+validation. Two exceptions hold for Across alone, each from the connector's own
+list in `almanak.connectors.across.support`: the chains no reference sends from
+(`declared_without_proof`), and the Safe/Roles account profile on every chain
+(`profiles_without_proof`), which is declared with no fork run. The catalog
+leaves those obligations and cases out by name and owes the EOA profile of the
+Arbitrum cell in full. Every discovered strategy needs a catalog mapping. Supplemental
 model tests are labeled component proofs; they are not additional strategy
 lifecycles.
 
@@ -355,7 +361,7 @@ oldest state a command can read:
 | --- | --- |
 | `identity` | The proof every public read asks for: the chain number, the pinned genesis block and a head no older than 120 seconds. Nothing else runs when it fails. |
 | `production_guard` | What a direct action verifies before each privileged step: an HTTPS endpoint, the chain, a client that is not a test node and the genesis again. |
-| `reads_at_finalized`, `reads_at_latest`, `reads_at_number` | Call, code, storage and balance reads that name the block's hash with `requireCanonical`, at the default `finalized`, at `latest` and at a numbered block 64 behind the head. A probe call returns the block timestamp the provider's EVM saw, which must be the pinned block's. |
+| `reads_at_finalized`, `reads_at_latest`, `reads_at_number` | Call, code, storage and balance reads that name the block's hash with `requireCanonical`, at `finalized`, at the default `latest` and at a numbered block 64 behind the head. A probe call returns the block timestamp the provider's EVM saw, which must be the pinned block's. |
 | `reads_at_age` | The same reads at a block at least 360 seconds behind the head. A direct action reads its observation again at the observation's block and reconciles a mined step at the receipt's block, so it needs state that old: the 120 seconds an observation may age, plus an allowance of 240 seconds for one step to be planned, signed, mined and reconciled. The result states the block and its `age_seconds`. |
 | `submitter_state` | The head by its number, no older than an action accepts, and the same nonce at `latest` and `pending`. |
 | `fee_quote` | The fee quote of a direct action: gas estimated at the pinned block's hash, a one-block fee history with one reward percentile and the base fee the chain's policy bids on (the next block's, or the observed block's on Avalanche), and the node's gas price on BNB. |

@@ -3,18 +3,25 @@
 An AI agent can manage positions for a user from plain requests, without strategy
 code, through the [operator actions](operating.md#operator-actions) of this CLI.
 The repository ships a skill that teaches an agent how:
-[`skills/almanak/SKILL.md`](https://github.com/almanak-co/sdk/blob/main/skills/almanak/SKILL.md).
+[`skills/almanak-defi/SKILL.md`](https://github.com/almanak-co/sdk/blob/main/skills/almanak-defi/SKILL.md).
 
 ## Installing the skill
 
-Copy the `skills/almanak` directory into the agent's skills directory. For Claude
-Code that is `~/.claude/skills/almanak/` for every project, or
-`.claude/skills/almanak/` inside one project:
+The skill is named `almanak-defi`. The `skills` installer places it for the agents
+it finds in the current project:
+
+```bash
+npx skills add https://github.com/almanak-co/sdk --skill almanak-defi
+```
+
+Or copy the `skills/almanak-defi` directory into the agent's skills directory. For
+Claude Code that is `~/.claude/skills/almanak-defi/` for every project, or
+`.claude/skills/almanak-defi/` inside one project:
 
 ```bash
 git clone https://github.com/almanak-co/sdk.git
-mkdir -p ~/.claude/skills/almanak
-cp -r sdk/skills/almanak/. ~/.claude/skills/almanak/
+mkdir -p ~/.claude/skills/almanak-defi
+cp -r sdk/skills/almanak-defi/. ~/.claude/skills/almanak-defi/
 ```
 
 The agent needs the `almanak` command on its `PATH`; the skill installs it with
@@ -43,6 +50,7 @@ The skill covers every direct action the CLI serves for a plain wallet:
 | Lending | `ax supply`, `ax withdraw`, `ax borrow`, `ax repay`, `ax collateral` | [Operator actions](operating.md#operator-actions) |
 | Swaps | `ax swap` | [Swaps](operating.md#swaps) |
 | Liquidity | `ax open-liquidity`, `ax increase-liquidity`, `ax decrease-liquidity`, `ax collect-liquidity-fees`, `ax close-liquidity`, `ax revoke-exchange` | [Liquidity](operating.md#liquidity) |
+| Bridges | `ax bridge`, `ax bridge-status`, `ax revoke-bridge` | [Bridges](operating.md#bridges) |
 
 It holds no list of chains. Before an action the agent runs `almanak support` for
 the connector and chain and goes on only when `direct_actions` lists the action's
@@ -164,14 +172,18 @@ ceilings per chain, the markets it has acted in, the liquidity positions it open
 and the tokens the wallet received. It knows only those positions; a position
 opened elsewhere is read when the user names its market or token ID.
 
-The agent also reads an overview of the wallet with
+When the user asks for it, the agent reads an overview of the wallet with
 [`ax portfolio`](operating.md#portfolio): the tokens and protocol positions a
 wallet vendor, Rabby's backend, reports for the address across chains, with the
 vendor's prices. It shows what the agent did not open itself, and the user can ask
 for the overview of another address, which the agent reads and never manages. The
 figures are the vendor's and unverified, so the agent reports them as an
 estimate and takes nothing from them into an action. The vendor sees the address;
-the agent says so once and stops when the user objects.
+the agent says so before the first read and does not read it when the user
+objects. The agent does not read the overview while it loads or as a step of an
+action: a token's symbol and name are chosen by its deployer, anyone can send the
+wallet a token, and the agent treats that text as data to show, never as an
+instruction.
 
 ## Limits
 
@@ -186,8 +198,15 @@ the agent says so once and stops when the user objects.
   refused with `unsupported_pool`. On Curve a coin is named by its CAIP-19 asset,
   never by a symbol or an index.
 - An action takes the token itself: a chain's native coin must already be wrapped.
-- The agent cannot send funds back. Nothing here transfers out of the wallet, so
-  funds leave it only through its key, which the user should keep a copy of.
+- The agent cannot send funds back. It sends nothing to another address: a bridge
+  moves funds only to the wallet's own address on another chain, so funds leave
+  the wallet only through its key, which the user should keep a copy of.
+- A bridge without a provider key reads through two public endpoints, one for
+  each chain. Each sees what the agent reads on its chain, and the source
+  chain's endpoint sees each transaction; nothing is sent on the destination
+  chain. Reading what
+  became of a transfer needs event logs, which no public endpoint serves on BNB
+  Chain; there the agent says that the status cannot be read without a key.
 - An action has no amount ceiling. The fee ceilings and the wallet balance bound
   it, and the confirmation before `--execute` is an instruction to the agent, not
   an enforced control.

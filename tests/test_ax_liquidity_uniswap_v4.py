@@ -19,7 +19,7 @@ from almanak.cli_arguments import build_parser, parse_validated
 from almanak.configuration.composed import Parameters as ComposedParameters
 from almanak.connectors import direct
 from almanak.connectors.composition import connector_from_wire
-from almanak.connectors.direct import ALLOCATION, ActionRequest
+from almanak.connectors.direct import ALLOCATION, ActionRequest, AlreadyComplete, NftNotHeld
 from almanak.connectors.support import RunMode, uniswap_candidate_entry, uniswap_support
 from almanak.connectors.uniswap_v4 import (
     abi,
@@ -42,6 +42,7 @@ from almanak.operator_deployment import refuse_adoption
 from almanak.strategy import StrategyDefinition
 from tests import test_ax_swap as family
 from tests import test_ax_swap_uniswap_v4 as swaps
+from tests.read_at_support import read_at
 
 CONNECTOR = "uniswap_v4"
 USDC, WETH, NATIVE = swaps.USDC, swaps.WETH, swaps.NATIVE
@@ -291,6 +292,9 @@ def test_a_wrong_token_id_is_refused_by_name(action):
     with pytest.raises(ValueError, match=f"NFT {TOKEN} holds no liquidity"):
         positions(market, action, Manager(market, liquidity=0))
     with pytest.raises(ValueError, match=f"holds no NFT {TOKEN}"):
+        positions(market, action, Manager(market, owner=None))
+    # A direct action pins the head: its refusal names the block and hints at no selector.
+    with pytest.raises(NftNotHeld, match=f"holds no NFT {TOKEN} at block {market.block.number}$"):
         positions(market, action, Manager(market, owner=None))
 
 
@@ -763,15 +767,16 @@ def test_a_revocation_zeroes_the_approvals_to_permit2_and_both_permit2_allowance
         validating(config, state, closed, after)[1](after)
 
 
-def test_a_revocation_is_refused_only_when_the_cleanup_has_nothing_to_clear():
+def test_a_revocation_is_already_complete_only_when_the_cleanup_has_nothing_to_clear():
     market = swaps.resolved()
     now = market.block.timestamp
     # Nothing at all, and Permit2 allowances that hold no amount and have expired.
     for granted in ({}, {"permits": ((0, now), (0, 0)), "routed": ((0, 0), (0, now - 1))}):
         _, config, _, bare = revoking(**granted)
         assert not bare.needs_cleanup
-        with pytest.raises(ValueError, match="nothing to revoke: no approval of a pool token"):
+        with pytest.raises(AlreadyComplete) as done:
             liquidity_direct.intent(config, (bare,), stated("revoke-exchange"))
+        assert str(done.value) == NOTHING_TO_REVOKE
     # A single base unit left to Permit2 is revoked.
     _, config, state, seen = revoking(tokens=(0, 1))
     assert [s.kind for s in revoked(config, state, seen)[0]] == ["revoke_erc20"]
@@ -973,6 +978,56 @@ def desk_over(tmp_path, config, build):
     return desk
 
 
+NOTHING_TO_REVOKE = (
+    "nothing to revoke: no approval of a pool token to Permit2 holds an amount, and no "
+    "Permit2 allowance to the pool's router or position manager holds an amount or has "
+    "yet to expire"
+)
+
+
+def revoking_desk(tmp_path, **granted):
+    market, config, _, _ = revoking()
+    return desk_over(tmp_path, config, lambda owned: observed(config, owned, market, **granted))
+
+
+@pytest.mark.parametrize("execute", [False, True])
+@pytest.mark.parametrize("expired", [False, True])
+def test_a_revocation_with_nothing_to_clear_completes_without_a_step(
+    tmp_path, monkeypatch, execute, expired
+):
+    # Nothing at all, or only Permit2 allowances that hold no amount and have expired.
+    now = swaps.resolved().block.timestamp
+    lapsed = {"permits": ((0, now), (0, 0)), "routed": ((0, 0), (0, now - 1))}
+    desk = revoking_desk(tmp_path, **(lapsed if expired else {}))
+    result = family.performed(monkeypatch, desk, stated("revoke-exchange"), execute=execute)
+    assert result == {
+        "action": "revoke-exchange",
+        "executed": False,
+        "completed": True,
+        "position_before": direct.binding(CONNECTOR).position(desk.store.load()),
+        "note": NOTHING_TO_REVOKE,
+    }
+    # The Permit2 note is for approvals the command will zero, and there are none.
+    assert result["position_before"]["allowances"] == []
+    assert "permit2_unexpired" not in result["position_before"]
+    assert family.untouched(desk)
+
+
+@pytest.mark.parametrize(
+    "granted",
+    [{"tokens": (0, 1)}, {"permits": ((0, 2**47), (0, 0))}],
+    ids=["approval_to_permit2", "unexpired_empty_permit2_allowance"],
+)
+@pytest.mark.parametrize("execute", [False, True])
+def test_a_revocation_of_what_the_wallet_left_is_still_admitted_and_planned(
+    tmp_path, monkeypatch, execute, granted
+):
+    desk = revoking_desk(tmp_path, **granted)
+    with pytest.raises(family.Planned):
+        family.performed(monkeypatch, desk, stated("revoke-exchange"), execute=execute)
+    assert desk.store.load().decision.intent.kind == "revoke_exchange"
+
+
 def test_the_gateway_admits_an_open_and_a_collection_of_an_adopted_position(tmp_path):
     market, config, _, _ = opening()
     desk = desk_over(tmp_path / "open", config, lambda owned: observed(config, owned, market))
@@ -1069,7 +1124,7 @@ def test_the_position_read_names_a_uniswap_v4_position_by_key_and_token_id(capsy
     for name in ("ALMANAK_AX_GATEWAY_URL", "ALMANAK_AX_GATEWAY_AUTH_FILE"):
         monkeypatch.delenv(name, raising=False)
     args = parse("liquidity-position", READ)
-    assert (args.product, args.block) == ("ax-liquidity-position", "finalized")
+    assert (args.product, args.block) == ("ax-liquidity-position", "latest")
     request = ax.parse_request(args)
     assert isinstance(request, PositionRequest) and request.token_id == TOKEN
     assert request.selection() == swaps.selection()
@@ -1122,3 +1177,61 @@ def test_the_position_read_reports_principal_and_the_fees_a_collection_would_pay
     with pytest.raises(ValueError, match="request chain differs from the reader chain"):
         reader.chain = SimpleNamespace(chain_id=ChainId("eip155:10"))
         position_request.read_liquidity_position(reader, request, market.block)
+
+
+class Transport:
+    def __init__(self, reader, block):
+        self.reader, self.block = reader, block
+
+    def __enter__(self):
+        self.reader.pin_block = lambda selector: self.block
+        return self.reader
+
+    def __exit__(self, *exc):
+        return False
+
+
+def missing_refusal(monkeypatch, *block):
+    market = swaps.resolved()
+    monkeypatch.setattr(
+        "almanak.connectors.uniswap_v4.resolution.resolve_market", lambda *a: market
+    )
+    reader = Manager(market, owner=None)
+    reader.chain = market.block.chain
+    monkeypatch.setattr(
+        ax, "observation_reader", lambda args, chain: Transport(reader, market.block)
+    )
+    with pytest.raises(NftNotHeld) as refused:
+        ax.liquidity_position(parse("liquidity-position", READ, *block))
+    return str(refused.value), market
+
+
+def test_a_missing_v4_nft_read_at_finalized_names_the_block_and_how_to_read_the_head(monkeypatch):
+    message, market = missing_refusal(monkeypatch, "--block", "finalized")
+    assert f"holds no NFT {TOKEN} at block {market.block.number}; " in message
+    assert "'finalized' block, which can trail the head by minutes" in message
+    assert message.endswith("a position just opened is read with --block latest")
+
+
+@pytest.mark.parametrize("block", [(), ("--block", "latest"), ("--block", "25908472")])
+def test_a_missing_v4_nft_read_at_the_head_or_a_number_gives_no_retry_hint(monkeypatch, block):
+    message, market = missing_refusal(monkeypatch, *block)
+    assert message.endswith(f"holds no NFT {TOKEN} at block {market.block.number}")
+    assert "finalized" not in message and "--block" not in message
+
+
+def test_the_v4_position_read_names_the_selector_that_chose_its_block(monkeypatch):
+    market = swaps.resolved()
+    reader = SimpleNamespace(chain=market.block.chain)
+    monkeypatch.setattr(
+        ax, "observation_reader", lambda args, chain: Transport(reader, market.block)
+    )
+    monkeypatch.setattr(
+        position_request, "read_liquidity_position", lambda *read: {"product": "liquidity_position"}
+    )
+    for block, selector in (((), "latest"), (("--block", "finalized"), "finalized")):
+        stated = read_at(monkeypatch, selector, market.block)
+        assert ax.liquidity_position(parse("liquidity-position", READ, *block)) == {
+            "product": "liquidity_position",
+            "read_at": stated,
+        }

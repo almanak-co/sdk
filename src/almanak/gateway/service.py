@@ -33,7 +33,7 @@ from almanak.operator_deployment import (
     is_operator,
     request_executed,
 )
-from almanak.state import Journal, Lease, decode_checkpoint
+from almanak.state import Journal, Lease, decode_checkpoint, lease_extended, mark_lease
 from almanak.strategy import StrategyDefinition
 from almanak.transaction_family import is_unsent
 
@@ -306,7 +306,7 @@ class GatewayService:
     def dispatch_fenced(self, method, request):
         """Run one lease-fenced request, holding the journal lock only to commit.
 
-        Provider reads and signing run against the checkpoint read under a current lease.
+        Provider reads and signing run against the checkpoint read as the lease's holder.
         The commit re-checks the lease, refuses a replacement of a checkpoint that changed
         meanwhile and submits only under the lock, so a superseded coordinator can neither
         commit nor broadcast, and renewals do not wait behind slow external calls.
@@ -322,6 +322,8 @@ class GatewayService:
                 )
         # Raised only after the commit, so a retained fault survives its own failure.
         if failure is not None:
+            # The commit that retained it also extended the lease.
+            mark_lease(failure, extended=True)
             raise failure
         return result
 
@@ -463,7 +465,8 @@ class GatewayService:
             and getattr(local.pending, "family", None) is None
         ):
             # Authority, simulation and budget checks run now; identity, nonce and the send
-            # repeat under the lock against an unchanged pending transaction.
+            # repeat under the lock against an unchanged pending transaction, and only
+            # while these checks are no older than the lease (`Writes.require_recent`).
             self.adapter.prepare_submission(local)
             if is_unsent(local.pending):
                 local = self.record_send(db, state, local)
@@ -498,6 +501,8 @@ class GatewayService:
         )
 
         def mark(current):
+            # Refused before the mark, so the attempt stays provably never sent.
+            db.require_recent(self.lease_seconds)
             now = project(current, self.route_chain) if self.route_chain else current
             if now.pending != local.pending:
                 raise DataError("conflict", "pending execution changed; reload before broadcasting")
@@ -520,6 +525,7 @@ class GatewayService:
             )
         if now.pending != local.pending:
             raise DataError("conflict", "pending execution changed; reload before broadcasting")
+        db.require_recent(self.lease_seconds)
         changed, sent = self.adapter.submit(local)
         if changed.pending != local.pending:
             # The adapter recorded in the pending attempt what its send returned, such as a
@@ -1108,9 +1114,10 @@ def http_server(service, token_file: Path, listen: Listen, *, request_type=None,
                     result = [item.model_dump(mode="json") for item in result]
                 self.reply(200, {"result": result})
             except (ValueError, ValidationError, KeyError) as exc:
-                self.reply(
+                self.refuse(
                     400,
                     {"error": "invalid_request", "message": "gateway request refused"},
+                    exc,
                     reason=refusal_reason(exc),
                 )
             except DataError as exc:
@@ -1120,13 +1127,21 @@ def http_server(service, token_file: Path, listen: Listen, *, request_type=None,
                 # A stuck attempt's stop carries the revert it wraps the same way.
                 decoded = "simulation_reverted" in (exc.kind, getattr(exc, "refusal_kind", None))
                 reason = f"{exc.kind}: {exc}" if decoded else None
-                self.reply(status, data_error_reply(exc), reason=reason)
+                self.refuse(status, data_error_reply(exc), exc, reason=reason)
             except RuntimeError as exc:
-                self.reply(409, {"error": "authority", "message": str(exc)})
+                self.refuse(409, {"error": "authority", "message": str(exc)}, exc)
             except (OSError, sqlite3.Error):
+                # The client reads this as unavailability and counts nothing from it.
                 self.reply(503, {"error": "unavailable", "message": "gateway storage unavailable"})
-            except Exception:
-                self.reply(500, {"error": "internal", "message": "gateway operation failed"})
+            except Exception as exc:
+                self.refuse(500, {"error": "internal", "message": "gateway operation failed"}, exc)
+
+        def refuse(self, status, payload, exc, reason=None):
+            # A fenced request whose failure still committed a lease extension says so,
+            # so the coordinator counts its lease from this answer.
+            if lease_extended(exc):
+                payload = {**payload, "lease_extended": True}
+            self.reply(status, payload, reason=reason)
 
     server = loopback_server(listen, Handler)
     # Drain admitted requests before closing their adapters or finalizing native objects.

@@ -246,7 +246,14 @@ def test_an_allocation_moves_to_its_source_fork_and_keeps_its_destination():
     assert allocation().chain == ARBITRUM
 
 
-def test_the_generated_operator_provisions_plain_accounts_for_an_eoa_only_connector():
+def test_the_generated_operator_provisions_plain_accounts_for_a_bridge():
+    """Across declares Safe/Roles accounts with no fork run behind them, so its fork
+    binding keeps the generated fixture plain: the unrun profile is never the default."""
+    from almanak.connectors.across.fork import AcrossFork
+    from almanak.connectors.composition import connector_from_wire
+
+    declared = connector_from_wire({"connector": "across"}).chain_support[0].account_profiles
+    assert "safe_roles" in declared and AcrossFork.plain_fixture_accounts is True
     parsed = read_inputs(REFERENCE)
     chains = sorted({account.chain for account in parsed.inputs.accounts.values()}, key=str)
     plan = FixturePlan(parsed.inputs, chains)
@@ -345,8 +352,8 @@ def test_the_in_process_fixture_of_a_bridge_forks_both_chains_of_its_route():
     assert ForkConfig.model_validate(built.model_dump()) == built
     assert ForkConfig.arrays("unchanged") == "unchanged"
     wire = fixture_wire()
-    # The destination chain declares no run mode and is a fork target all the same; a
-    # fixture without it, or with a chain no route names, is refused.
+    # A route's two chains are its fork targets; a fixture without one of them, or
+    # with a chain no route names, is refused.
     for forks in (wire["forks"][:1], wire["forks"][1:]):
         with pytest.raises(ValueError, match="source and destination chain"):
             fixture(forks=forks)
@@ -370,6 +377,16 @@ def test_a_bridge_fixture_funds_exactly_its_two_named_eoa_accounts():
     }
     with pytest.raises(ValueError, match="EOA accounts only"):
         fixture(funds=[plain, wire["funds"][1]])
+    # A Safe fund with its fixture operator is refused too, with the cause: every fork
+    # run of a standalone bridge reads this fixture, so a Safe bridge has no fork run.
+    safe = {"account": "arb", "operator": "operator", "assets": wire["funds"][0]["assets"]}
+    operator = {
+        "name": "operator",
+        "native_balance": wire["funds"][0]["native_balance"],
+        "foundry_account_index": 9,
+    }
+    with pytest.raises(ValueError, match="a Safe/Roles bridge has no fork run"):
+        fixture(funds=[safe, wire["funds"][1]], operators=[operator])
 
 
 def gas_policy(account, chain):
