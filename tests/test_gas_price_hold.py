@@ -328,8 +328,8 @@ def test_fixed_operator_fees_above_the_ceiling_stop_instead_of_holding(monkeypat
         execution, "execution_gas", lambda config: SimpleNamespace(policy=lambda a: limits)
     )
 
-    def validate(state, operation, balance, gas, price, exposure):
-        validate_fee_limits(limits, gas, price, exposure)
+    def validate(state, operation, balance, gas, price, exposure, quote):
+        validate_fee_limits(limits, gas, price, exposure, quote)
 
     monkeypatch.setattr(execution, "validate_budget", validate)
     operation = SimpleNamespace(account="main")
