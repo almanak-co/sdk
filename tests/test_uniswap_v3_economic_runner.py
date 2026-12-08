@@ -1,5 +1,6 @@
 """Shared journal and sandbox proofs with a deliberately frozen captured pool path."""
 
+from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,7 +58,14 @@ def runner(monkeypatch):
         strategy = StrategyDefinition(
             filename="strategy.py", source=(directory / "strategy.py").read_text()
         )
-        book = SimpleNamespace(at=lambda target, time: record, baselines={})
+        # Every time reads the one captured sample, so the timeline every target reads
+        # for the diluted fee estimate holds that sample alone.
+        timeline = SimpleNamespace(times=(record.available_at,), rows=(record,))
+        book = SimpleNamespace(
+            at=lambda target, time: record,
+            baselines={},
+            timelines=defaultdict(lambda: timeline),
+        )
         model = EconomicModel(config, settings, strategy, book)
         journal = Journal(path, State)
         journal.create(UniswapEconomic.initial(settings, config, interval))
@@ -84,7 +92,18 @@ def assert_roundtrip(result, model, style, *, close_intent="close_liquidity"):
     assert result.delivered == len(expected)
     report = UniswapEconomic.report(result, model)
     assert report["closed"] and report["missing_inputs"] == []
+    assert_dilution_estimated(report)
     assert result.portfolio.positions[0].payload.owned.position is None
+
+
+def assert_dilution_estimated(report):
+    """Real results pass through the estimate; one frozen sample credits no interval fees."""
+    estimates = [position["diluted_fee_estimate"] for position in report["positions"]]
+    assert estimates
+    for block in estimates:
+        assert block["measurement_status"] == "estimated", block
+        assert block["diluted_fees"] == block["interval_fees"]
+        assert block["fee_intervals"] == block["fee_intervals_without_active_liquidity"] == 0
 
 
 @pytest.mark.parametrize("index", [0, 1])

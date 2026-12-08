@@ -89,3 +89,15 @@ def test_retained_pinned_pool_uses_only_the_exercise_amount_when_already_in_rang
     assert plan.entry_amount == 0
     assert plan.amount == EXERCISE
     assert LOWER <= plan.end_tick < UPPER
+
+
+def test_a_trade_past_the_sample_coverage_is_named_as_insufficient_coverage():
+    # The coverage refusal now names its bounds after a fixed prefix; the harness must
+    # still recognize it rather than pass the connector's error through.
+    retained = sample(
+        tick=-66293,
+        sqrt_price_x96=2880239612059260558951671455,
+        liquidity=149448935108167099987,
+    )
+    with pytest.raises(ValueError, match="coverage is insufficient for the bounded trade"):
+        fee_exercise_plan(retained, target(), 10**30, 10**31)
