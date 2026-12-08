@@ -159,11 +159,41 @@ def base_fee_observation(fees, basis):
     raise ValueError("fee history does not provide the explicitly selected basis")
 
 
-def validate_fee_limits(policy, gas, price, op_exposure=0):
+def bid_parts(policy, price, quote):
+    """The parts of a quoted bid, for a refusal to name; empty unless they produce `price`.
+
+    A price that is not this quote's own bid, such as a replacement's raised price, is
+    never described by parts that did not produce it. The node's price is named only
+    when it floored the bid.
+    """
+    if quote is None:
+        return ""
+    basis = "next block's" if quote.next_base_fee is not None else "observed block's"
+    multiplier = policy.base_fee_multiplier_bps
+    bid = (quote.market_base_fee * multiplier + 9999) // 10000 + quote.priority_fee
+    floor = quote.node_gas_price or 0
+    if max(bid, floor) != price:
+        return ""
+    raised = (
+        f", raised to the node's gas price of {floor} wei because this chain's fee "
+        "history reports no tips"
+        if floor > bid
+        else ""
+    )
+    return (
+        f"; the bid is the {basis} base fee of {quote.market_base_fee} wei times "
+        f"{multiplier} bps base_fee_multiplier_bps plus a priority fee of "
+        f"{quote.priority_fee} wei{raised}; the quote is from one block, so a retry "
+        "quotes again"
+    )
+
+
+def validate_fee_limits(policy, gas, price, op_exposure=0, quote=None):
     """Refuse a transaction outside the author's gas policy, naming the values compared.
 
     Gas policy values and market quotes are not secrets; the author needs them to choose
-    workable ceilings, so each refusal carries them to the coordinator's status.
+    workable ceilings, so each refusal carries them to the coordinator's status. `quote`
+    is the fee quote that produced `price`, when the caller holds it.
     """
     if not 0 < gas <= policy.max_gas_limit:
         raise DataError(
@@ -176,7 +206,7 @@ def validate_fee_limits(policy, gas, price, op_exposure=0):
         raise DataError(
             "gas_price",
             f"market gas quote exceeds the configured price ceiling: quoted {price} wei, "
-            f"max_gas_price_wei is {policy.max_gas_price_wei}",
+            f"max_gas_price_wei is {policy.max_gas_price_wei}" + bid_parts(policy, price, quote),
         )
     cost = gas * price + op_exposure
     if cost > policy.max_transaction_fee.amount:
@@ -190,12 +220,12 @@ def validate_fee_limits(policy, gas, price, op_exposure=0):
         )
 
 
-def validate_budget(state, operation, balance, gas, price, op_exposure=0):
+def validate_budget(state, operation, balance, gas, price, op_exposure=0, quote=None):
     admitted = execution_gas(state.config)
     if admitted is None:
         raise ValueError("gas budget validation requires admitted execution policy")
     policy = admitted.policy(operation.account)
-    validate_fee_limits(policy, gas, price, op_exposure)
+    validate_fee_limits(policy, gas, price, op_exposure, quote)
     payer = state.config.accounts.binding(operation.account).profile.submitter
     spent = sum(
         o.gas_paid.amount
