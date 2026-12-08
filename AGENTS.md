@@ -1238,7 +1238,8 @@ independently.
 - Proposed, not accepted: a direct Uniswap V4 mint approves the stated amounts
   of its allocation, once: the ERC-20 approval to Permit2 and the Permit2
   allowance to the position manager, for each currency the mint may take any
-  of. Its liquidity is the most the stated amounts cover at both edges of the
+  of. An approval that already covers a stated amount is used as it stands and
+  is not reduced. Its liquidity is the most the stated amounts cover at both edges of the
   operator's stated slippage around the price its step is planned at, so both
   maximums stay within the stated amounts and a price move within the slippage
   in either direction fits them. Consequences: the approval standing after a
@@ -1246,7 +1247,9 @@ independently.
   spenders, until `ax revoke-exchange` clears it; the minted position is
   smaller than the stated amounts cover at the planned price, by about half
   the slippage in a wide range and by half the position or more in a range
-  narrower than the slippage, and the rest stays in the wallet. One amount
+  narrower than the slippage when the stated amounts are in the proportion the
+  range takes at the price, less when one amount is larger than that needs, and
+  the rest stays in the wallet. One amount
   stated for a range the price lies beside is not sized for the slippage: its
   mint is for all that amount covers and may take none of the other currency.
   The approval amounts and the sizing are planning and gateway rules, not

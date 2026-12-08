@@ -1434,9 +1434,11 @@ wallet. In a range much wider than the slippage the difference is about half the
 slippage: about 0.5% at `--slippage-bps 100` over the full range. A narrow range needs
 more of a currency for each move of the price, so the difference grows: about 8% at
 `--slippage-bps 50` in a range of 6% either side of the price, about 20% in one of 2%
-either side, and half or
-more where the slippage reaches both bounds of the range. State the smallest slippage the step
-needs to mint closest to the stated amounts.
+either side, and half or more where the slippage reaches both bounds of the range
+and the stated amounts are in the proportion the range takes at the price. Where one
+amount is larger than that proportion needs, the other amount sets the size and the
+difference is smaller. State the smallest slippage the step needs to mint closest to
+the stated amounts.
 
 The range bounds what the slippage cannot. Where an edge of the slippage lies at or
 beyond a bound of the range, the mint may take all the range holds of that currency,
