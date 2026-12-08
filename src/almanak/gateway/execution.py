@@ -39,9 +39,64 @@ from almanak.transaction_family import (
 
 # Attempts awaiting revalidation are few; older readings fall back to a fresh read.
 NODE_READINGS = 16
+# Venue answers awaiting the verification of their plan; older ones are asked again.
+VENUE_ANSWERS = 16
 # Signing needs at least 1/DEADLINE_MARGIN_DIVISOR of the allocation's `deadline_seconds`
 # left on a deadline-bound operation, so inclusion latency cannot outlast the deadline.
 DEADLINE_MARGIN_DIVISOR = 2
+
+
+class VenueAnswers:
+    """A gateway's own answers of a venue, each asked once while it is retained.
+
+    A venue's answer is not block-addressable: asking again gives another. The
+    verification of a reserved plan prepares the same decision at the same block again
+    and must arrive at the same plan, so it reuses this gateway's own answer. A caller
+    never supplies one. An answer no longer retained, as after a gateway restart between
+    a preparation and its reservation, is asked again: the submitted plan then differs
+    and is refused before anything is signed, and a later preparation makes a new plan.
+    The answer is not authority: admission runs on every preparation, retained or not.
+    """
+
+    def __init__(self, limit: int = VENUE_ANSWERS):
+        self.limit = limit
+        self.answers: dict[object, object] = {}
+        self.lock = threading.Lock()
+
+    def once(self, key, ask):
+        """The retained answer for `key`, asking only when none is retained.
+
+        Only an answer is retained. A transport failure or an unreadable body raises out
+        of `ask` and leaves nothing behind, so the next preparation asks again. An
+        answer that admission then refuses is retained like any other: it is what the
+        venue said for this decision at this block, the refusal follows from it and
+        that block alone, and the next block is another question.
+        """
+        with self.lock:
+            if key in self.answers:
+                return self.answers[key]
+        answer = ask()
+        with self.lock:
+            # Two overlapping preparations may both have asked: the first answer kept is
+            # the one both plan from, so both arrive at the same plan.
+            retained = self.answers.setdefault(key, answer)
+            while len(self.answers) > self.limit:
+                self.answers.pop(next(iter(self.answers)))
+            return retained
+
+
+def plan_operation(gateway, state, intent, before):
+    """The next operation of the retained decision.
+
+    A connector whose step needs a venue quote plans through `quoted_operation`: only
+    this trusted side reads the venue, and the connector's own `validate_operation`
+    re-checks the quoted terms against the pinned snapshot on every later validation.
+    """
+    adapter = gateway.connector.execution
+    quoted = getattr(adapter, "quoted_operation", None)
+    if quoted is not None:
+        return quoted(gateway, state, intent, before)
+    return adapter.operation(gateway.config, state, intent, before)
 
 
 class EvmGateway:
@@ -61,6 +116,7 @@ class EvmGateway:
         # this gateway's own reading; a caller never supplies it.
         self.node_readings: dict[tuple[str, str], int] = {}
         self.node_readings_lock = threading.Lock()
+        self.venue_answers = VenueAnswers()
         self.authority_reads: dict[tuple[str, str], ReadPlan] = {}
         # A provider's transient read failure, such as a just-mined receipt block that a
         # lagging backend does not yet serve, is re-sent within a short budget. A local fork
@@ -80,6 +136,13 @@ class EvmGateway:
     @property
     def connector(self):
         return connector_for(self.config)
+
+    @property
+    def venue_transports(self) -> dict[str, object]:
+        """The transports this gateway's environment lets a connector ask a venue
+        through, by venue name. Each environment's gateway states its own; a connector
+        that finds none for its venue refuses, so none inherits another's transport."""
+        return {}
 
     def close(self):
         self.reader.__exit__()
@@ -122,9 +185,43 @@ class EvmGateway:
             is not None
         ):
             return
-        balances = {o.target: o.native_balance for o in self.observe(state)}
-        balance = balances[state.pending.operation.target]
-        self.validate_fee_budget(state, state.pending, balance)
+        self.refuse_taken_nonce(state)
+        self.validate_fee_budget(state, state.pending, self.payer_balance(state))
+
+    def refuse_taken_nonce(self, state) -> None:
+        """Refuse an operator deployment's signed step whose nonce is already taken.
+
+        Once the submitter's count is past the step's nonce the bytes cannot be mined,
+        so the payer's balance says nothing about them. The refusal is `nonce_conflict`,
+        raised here so that no send depends on a later read agreeing with this one, and
+        it is what lets the coordinator ask for the consumed-nonce proof. A strategy
+        deployment keeps its fee check first, as before.
+        """
+        from almanak.operator_deployment import is_operator
+
+        slot = submission_slot(state.pending) if is_operator(state) else None
+        if slot is None:
+            return
+        submitter, nonce = slot
+        if int(self.reader._rpc("eth_getTransactionCount", [submitter, "latest"]), 16) > nonce:
+            raise DataError(
+                "nonce_conflict",
+                "unknown execution occupies the recorded nonce; reconcile before continuing",
+            )
+
+    def payer_balance(self, state):
+        """The gas payer's balance that a signed attempt's fee budget is checked against.
+
+        A connector that observes this attempt in its own way (`own_observer`) is
+        read that way here too: this is a check before the attempt's bytes are sent.
+        """
+        pending = state.pending
+        if self.own_observer(pending) is None:
+            balances = {o.target: o.native_balance for o in self.observe(state)}
+            return balances[pending.operation.target]
+        self.guard()
+        block = self.reader.pin_block(int(self.reader._rpc("eth_blockNumber", []), 16))
+        return self.current_snapshot(pending, block).native_balance
 
     def execution_cost(self, pending, receipt):
         from almanak.gateway.evm_fees import charged_fees
@@ -152,6 +249,33 @@ class EvmGateway:
         if self.reader.pin_block(block.number) != block:
             raise DataError("reorganization", "snapshot block is no longer canonical")
         return self.connector.execution.snapshot(self, name, block, reference)
+
+    def current_snapshot(self, plan, block):
+        """The observation at `block` that a plan is validated against.
+
+        It is the plan's allocation read against the observation the plan was made
+        from, unless the connector observes this plan in its own way (`own_observer`).
+        """
+        observe = self.own_observer(plan)
+        if observe is None:
+            return self.snapshot(plan.operation.allocation, block, plan.before)
+        if self.reader.pin_block(block.number) != block:
+            raise DataError("reorganization", "snapshot block is no longer canonical")
+        return observe(self, plan, block)
+
+    def own_observer(self, plan):
+        """The connector's own current observation of this plan, or None for the shared one.
+
+        A connector whose observation depends on whether a plan's bytes are already
+        signed states `current_observer(plan)`, which returns the observation to use or
+        None. A transaction family never takes it: fee replacement validates a new
+        candidate, which is still to be signed, through the same path as recorded bytes,
+        so a family is always observed as unsigned work is.
+        """
+        select = getattr(self.connector.execution, "current_observer", None)
+        if select is None or getattr(plan, "family", None) is not None:
+            return None
+        return select(plan)
 
     def observe(self, state=None):
         self.guard()
@@ -233,7 +357,7 @@ class EvmGateway:
 
     def prepare(self, state, intent, before, attempt_id):
         self.require_preparation(state, intent, before)
-        operation = self.connector.execution.operation(self.config, state, intent, before)
+        operation = plan_operation(self, state, intent, before)
         return self.prepare_operation(state, operation, before, attempt_id)
 
     def require_preparation(self, state, intent, before):
@@ -489,7 +613,7 @@ class EvmGateway:
         self.guard()
         block = self.reader.pin_block("latest")
         self.require_fresh(block)
-        current = self.snapshot(plan.operation.allocation, block, plan.before)
+        current = self.current_snapshot(plan, block)
         self.connector.execution.validate_current(self, plan, current)
         exposure = self.retained_fee_exposure(plan) if execution_gas(self.config) is not None else 0
         if current.native_balance.amount < plan.gas * plan.gas_price + exposure:
@@ -647,10 +771,53 @@ class EvmGateway:
         if self.submitted(pending):
             raise ValueError("a transaction the provider still holds cannot be released")
         self.require_nonce_unused(pending)
-        if not is_unsent(pending) and not self.expired_at_head(pending.operation):
+        if is_unsent(pending):
+            return
+        if not self.expired_at_head(pending.operation):
             raise ValueError(
                 "only a transaction never sent or past its protocol deadline can be released"
             )
+        self.require_unused_past_deadline(pending)
+
+    def require_unused_past_deadline(self, pending):
+        """Hold the deadline and the nonce to one pinned block.
+
+        The reads above are separate calls, and nodes behind one endpoint can disagree: one
+        that lags shows no receipt and an unused nonce, another shows a head past the
+        deadline. A block past the deadline whose own state still has the nonce unused shows
+        that the transaction was not mined up to that block, and after it the protocol
+        reverts it. The nonce is read by that block's hash, required canonical, so a node on
+        another history at the same height, or one that does not hold the block, refuses.
+        """
+        expired = self.connector.execution.expired
+        submitter = self.config.accounts.binding(pending.operation.account).profile.submitter
+        with self.reader.retained_pin():
+            block = self.reader.pin_block("latest")
+            # By hash, never by number: two nodes can hold different blocks at one height.
+            selector = {"blockHash": block.hash, "requireCanonical": True}
+            count = int(
+                self.reader._rpc("eth_getTransactionCount", [submitter.address, selector]), 16
+            )
+        if not expired(pending.operation, block):
+            raise ValueError(
+                "only a transaction never sent or past its protocol deadline can be released"
+            )
+        if count != pending.nonce:
+            raise DataError(
+                "nonce_conflict",
+                "the recorded nonce is used at the block past the deadline; reconcile before"
+                " continuing",
+            )
+
+    def superseded(self, pending):
+        """Evidence that a final transaction took the attempt's nonce, or a refusal.
+
+        Unlike `require_releasable` this needs no deadline and no unused nonce: the
+        attempt can never be mined at all. See `almanak.gateway.consumed_nonce`.
+        """
+        from almanak.gateway.consumed_nonce import prove
+
+        return prove(self, pending)
 
     def broadcast(self, pending, permissions=None, *, state=None):
         if pending.family is not None:
@@ -768,19 +935,35 @@ def unsendable_refusal(pending, refusal) -> bool:
 
 
 def unsendable(config, pending, refusal):
-    submitter = config.accounts.binding(pending.operation.account).profile.submitter.address
+    profile = config.accounts.binding(pending.operation.account).profile
     return Unsendable(
         refusal.kind,
-        f"the signed attempt at nonce {pending.nonce} from submitter {submitter} no longer"
-        f" passes current validation ({refusal.kind}: {refusal}). It may already have been"
-        " sent and its calldata enforces no deadline, so it is never released. Restore what"
-        " validation requires (for example fund the gas payer, or wait for the market) and"
-        " resume. Cancelling the nonce instead retires the deployment: no"
-        " reconciliation of a foreign transaction at a recorded nonce exists yet, so every"
-        " resume then stops at the occupied nonce. A cancel must replace any copy a"
-        f" provider holds, so it needs a higher fee than the signed attempt's at nonce"
-        f" {pending.nonce}",
+        f"the signed attempt at nonce {pending.nonce} from submitter"
+        f" {profile.submitter.address} no longer passes current validation"
+        f" ({refusal.kind}: {refusal}). It may already have been"
+        " sent and its calldata enforces no deadline, so no deadline releases it. Restore"
+        " what validation requires (for example fund the gas payer, or wait for the market)"
+        " and resume. Cancelling the nonce instead retires a strategy deployment: it has no"
+        " reconciliation of a foreign transaction at a recorded nonce, so every resume"
+        f" then stops at the occupied nonce. {cancelled_record(profile.fund.chain.chain_id)}"
+        " A cancel must replace any copy a provider holds, so it needs a higher fee than"
+        f" the signed attempt's at nonce {pending.nonce}",
         code=refusal.code,
+    )
+
+
+def cancelled_record(chain) -> str:
+    """What cancelling the nonce does to a direct action's record on this network."""
+    from almanak.chains import finality_margin
+
+    if finality_margin(chain) is None:
+        return (
+            f"On {chain} a used nonce releases no direct action's record either, so"
+            " cancelling there frees nothing and leaves the record unresolvable."
+        )
+    return (
+        "A direct action's record is released by `ax recover` once the cancelling"
+        " transaction is final."
     )
 
 

@@ -35,12 +35,22 @@ ALCHEMY_NETWORKS = {
 # signs what its reads resolve: that risk is the caller's when they name one.
 #
 # A pair is listed only after it passed every check of `scripts/qualify_public_rpc.py`
-# in repeated full runs: the pinned genesis, state at `finalized`, `latest` and a
-# numbered block, and the fee quote and receipt reads of a direct action. A pass is a
-# point-in-time result, and a transient refusal fails a run as it would fail a command,
-# so a listed endpoint can still refuse a read. A shared provider is absent from a chain
-# where its keyless tier refused one of those reads in those runs, and a chain
-# operator's own endpoint is listed under the operator's name. HyperEVM has no entry.
+# in repeated full runs, with the one exception stated below: the pinned genesis, state
+# at `finalized`, `latest`, a numbered block and a block at least 360 seconds behind the
+# head, and the fee quote and receipt reads of a direct action. Those seconds are the
+# floor the tool checks, the accepted observation age plus an allowance for one step,
+# not the oldest state a command can read. A pass is a point-in-time result, and a
+# transient refusal fails a run as it would fail a command, so a listed endpoint can
+# still refuse a read. A shared provider is absent from a chain where its keyless tier
+# refused one of those reads in those runs, and a chain operator's own endpoint is
+# listed under the operator's name. HyperEVM has no entry.
+#
+# One listed pair does not meet the 360 seconds: `publicnode` on Avalanche answered
+# state reads 64 blocks behind its head and left reads 128 blocks (106 seconds) and
+# older unanswered, passing that check in one of three runs. It stays listed because
+# no other keyless Avalanche endpoint qualified.
+# BNB Chain's own endpoint is not listed: it keeps less than a minute of state, and a
+# direct action reads at blocks older than that when it reconciles a mined step.
 # Removing a pair strands no kept action record: `ax recover` takes a named transport
 # when the record's own endpoint is no longer listed.
 PUBLIC_RPC: dict[str, dict[ChainId, str]] = {
@@ -55,11 +65,21 @@ PUBLIC_RPC: dict[str, dict[ChainId, str]] = {
         ChainId("eip155:137"): "https://polygon.drpc.org",
         ChainId("eip155:4663"): "https://robinhood.drpc.org",
     },
+    "blastapi": {ChainId("eip155:56"): "https://bsc-mainnet.public.blastapi.io"},
     "base": {ChainId("eip155:8453"): "https://mainnet.base.org"},
     "arbitrum": {ChainId("eip155:42161"): "https://arb1.arbitrum.io/rpc"},
-    "bnbchain": {ChainId("eip155:56"): "https://bsc-dataseed.bnbchain.org"},
     "optimism": {ChainId("eip155:10"): "https://mainnet.optimism.io"},
 }
+
+
+# Blocks one `eth_getLogs` request may span on a listed endpoint whose keyless tier
+# serves less than a settlement page. `ax bridge-status` pages its scans by this; no
+# other command reads event pages through a public endpoint. Measured read-only on
+# 25 November 2026 on each chain `drpc` is listed for: a 100-block query of the Across
+# SpokePool was served and a 2,000-block one refused with HTTP 400, `ranges over 100
+# blocks are not supported on free plan`. An endpoint without an entry is asked for
+# whole pages, and one that serves no log query at all refuses the scan with its cause.
+PUBLIC_LOG_SPAN: dict[str, int] = {"drpc": 100}
 
 
 class PublicProvider(Model):

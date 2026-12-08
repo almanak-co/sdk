@@ -33,7 +33,7 @@ from almanak.operator_deployment import (
     is_operator,
     request_executed,
 )
-from almanak.state import Journal, Lease, decode_checkpoint
+from almanak.state import Journal, Lease, decode_checkpoint, lease_extended, mark_lease
 from almanak.strategy import StrategyDefinition
 from almanak.transaction_family import is_unsent
 
@@ -80,6 +80,7 @@ FIELDS = {
     "request-cancel-plan": {"coordinator", "deployment_id", "attempt_id"},
     "external-reconcile": {"coordinator", "deployment_id"},
     "family": {"coordinator", "deployment_id", "family_id", "candidate_index", "action"},
+    "superseded": {"coordinator", "deployment_id"},
 }
 
 
@@ -305,7 +306,7 @@ class GatewayService:
     def dispatch_fenced(self, method, request):
         """Run one lease-fenced request, holding the journal lock only to commit.
 
-        Provider reads and signing run against the checkpoint read under a current lease.
+        Provider reads and signing run against the checkpoint read as the lease's holder.
         The commit re-checks the lease, refuses a replacement of a checkpoint that changed
         meanwhile and submits only under the lock, so a superseded coordinator can neither
         commit nor broadcast, and renewals do not wait behind slow external calls.
@@ -321,6 +322,8 @@ class GatewayService:
                 )
         # Raised only after the commit, so a retained fault survives its own failure.
         if failure is not None:
+            # The commit that retained it also extended the lease.
+            mark_lease(failure, extended=True)
             raise failure
         return result
 
@@ -462,7 +465,8 @@ class GatewayService:
             and getattr(local.pending, "family", None) is None
         ):
             # Authority, simulation and budget checks run now; identity, nonce and the send
-            # repeat under the lock against an unchanged pending transaction.
+            # repeat under the lock against an unchanged pending transaction, and only
+            # while these checks are no older than the lease (`Writes.require_recent`).
             self.adapter.prepare_submission(local)
             if is_unsent(local.pending):
                 local = self.record_send(db, state, local)
@@ -497,6 +501,8 @@ class GatewayService:
         )
 
         def mark(current):
+            # Refused before the mark, so the attempt stays provably never sent.
+            db.require_recent(self.lease_seconds)
             now = project(current, self.route_chain) if self.route_chain else current
             if now.pending != local.pending:
                 raise DataError("conflict", "pending execution changed; reload before broadcasting")
@@ -519,6 +525,7 @@ class GatewayService:
             )
         if now.pending != local.pending:
             raise DataError("conflict", "pending execution changed; reload before broadcasting")
+        db.require_recent(self.lease_seconds)
         changed, sent = self.adapter.submit(local)
         if changed.pending != local.pending:
             # The adapter recorded in the pending attempt what its send returned, such as a
@@ -539,6 +546,10 @@ class GatewayService:
             if receipt is None:
                 raise DataError("unavailable", "the recorded transaction has no receipt")
             return self.adapter.reconcile(state.pending, receipt)
+        if method == "superseded":
+            if not is_operator(state):
+                raise ValueError("only an operator deployment drops a superseded signed step")
+            return self.proven_superseded(state)
 
         raise ValueError("unsupported gateway operation")
 
@@ -716,6 +727,9 @@ class GatewayService:
     def validate_pending_resolution(self, before, after):
         if after.plan is not None and after.pending is not None:
             raise ValueError("a deployment admits only one transaction attempt")
+        if recorded_superseded(before) != recorded_superseded(after):
+            if before.pending is None or superseded_change(before, after) is None:
+                raise ValueError("a proof is recorded only with the drop of its signed step")
         if before.pending is not None and after.pending != before.pending:
             if after.pending is None and after.outcomes == before.outcomes:
                 self.validate_released_attempt(before, after)
@@ -725,9 +739,47 @@ class GatewayService:
     def validate_released_attempt(self, before, after):
         from almanak.request_runtime import release_pending
 
+        if self.superseded_drop(before, after):
+            return
         if after != release_pending(before):
             raise ValueError("a transaction is released only with its decision")
         self.adapter.require_releasable(before.pending)
+
+    def superseded_drop(self, before, after) -> bool:
+        """Whether an operator deployment drops a signed step a final transaction superseded.
+
+        The update records the proof it rests on, which sets it apart from every release.
+        It is admitted only when that record is exactly what the gateway proves now.
+        """
+        from almanak.request_runtime import drop_superseded
+
+        recorded = superseded_change(before, after)
+        if recorded is None:
+            return False
+        if not is_operator(before):
+            raise ValueError("only an operator deployment drops a superseded signed step")
+        if after != drop_superseded(before, recorded):
+            raise ValueError("a superseded step is dropped only with its proof and its decision")
+        if recorded != self.proven_superseded(before):
+            raise ValueError("recorded proof differs from the gateway's own")
+        return True
+
+    def proven_superseded(self, state):
+        """The adapter's proof for the signed step, unless a released attempt took the nonce.
+
+        The transaction the proof names must be foreign to the deployment. When it is
+        the transaction of an attempt released earlier at that nonce, that attempt was
+        mined after all: its execution has to be reconciled from its own receipt, so
+        the drop, which would settle it without an outcome, is refused.
+        """
+        proof = self.adapter.superseded(state.pending)
+        if any(item.tx_hash == proof.consumed_by for item in getattr(state, "released", ())):
+            raise DataError(
+                "nonce_conflict",
+                f"the released attempt {proof.consumed_by} was mined at the recorded nonce;"
+                " reconcile it before continuing",
+            )
+        return proof
 
     def validate_released_record(self, before, after):
         """Released attempts change only by a release or by reconciling their nonce.
@@ -741,8 +793,9 @@ class GatewayService:
         retained, changed = getattr(before, "released", ()), getattr(after, "released", ())
         if before.pending is not None and after.pending is None:
             if after.outcomes == before.outcomes:
-                # Exactness: validate_released_attempt. A never-sent attempt is not retained.
-                expected = retained if is_unsent(before.pending) else (*retained, before.pending)
+                # Exactness: validate_released_attempt. A never-sent attempt is not retained,
+                # nor is an operator deployment's step that a final transaction superseded.
+                expected = self.released_after_release(before, after)
             else:
                 expected = settle_released(before, before.pending).get("released", retained)
             if changed == expected:
@@ -750,6 +803,22 @@ class GatewayService:
         elif retained == changed:
             return
         raise ValueError("released attempts are retained until an attempt at their nonce settles")
+
+    @staticmethod
+    def released_after_release(before, after):
+        """What `released` holds once a signed attempt leaves without an outcome.
+
+        A never-sent attempt is not retained. An operator deployment's step that a final
+        transaction superseded is not retained either, and settles the attempts released
+        earlier at its nonce, which that transaction took as well. Any other release
+        retains the attempt.
+        """
+        from almanak.request_runtime import settle_released
+
+        retained = getattr(before, "released", ())
+        if superseded_change(before, after) is not None:
+            return settle_released(before, before.pending).get("released", retained)
+        return retained if is_unsent(before.pending) else (*retained, before.pending)
 
     def validate_resolved_outcome(self, before, after):
         if after.pending is not None or len(after.outcomes) != len(before.outcomes) + 1:
@@ -856,6 +925,20 @@ def differing(plan, prepared) -> list[str]:
     names = getattr(type(prepared), "model_fields", None) or vars(prepared)
     parts = [name for name in names if getattr(plan, name, None) != getattr(prepared, name)]
     return parts or ["plan"]
+
+
+def recorded_superseded(state) -> tuple:
+    return getattr(state, "superseded", ())
+
+
+def superseded_change(before, after):
+    """The one proof `after` adds while it drops `before`'s signed step, or None."""
+    earlier, later = recorded_superseded(before), recorded_superseded(after)
+    if after.pending is not None or after.outcomes != before.outcomes:
+        return None
+    if len(later) != len(earlier) + 1 or later[:-1] != earlier:
+        return None
+    return later[-1]
 
 
 def keeps_lock(method, request, state) -> bool:
@@ -1031,9 +1114,10 @@ def http_server(service, token_file: Path, listen: Listen, *, request_type=None,
                     result = [item.model_dump(mode="json") for item in result]
                 self.reply(200, {"result": result})
             except (ValueError, ValidationError, KeyError) as exc:
-                self.reply(
+                self.refuse(
                     400,
                     {"error": "invalid_request", "message": "gateway request refused"},
+                    exc,
                     reason=refusal_reason(exc),
                 )
             except DataError as exc:
@@ -1043,13 +1127,21 @@ def http_server(service, token_file: Path, listen: Listen, *, request_type=None,
                 # A stuck attempt's stop carries the revert it wraps the same way.
                 decoded = "simulation_reverted" in (exc.kind, getattr(exc, "refusal_kind", None))
                 reason = f"{exc.kind}: {exc}" if decoded else None
-                self.reply(status, data_error_reply(exc), reason=reason)
+                self.refuse(status, data_error_reply(exc), exc, reason=reason)
             except RuntimeError as exc:
-                self.reply(409, {"error": "authority", "message": str(exc)})
+                self.refuse(409, {"error": "authority", "message": str(exc)}, exc)
             except (OSError, sqlite3.Error):
+                # The client reads this as unavailability and counts nothing from it.
                 self.reply(503, {"error": "unavailable", "message": "gateway storage unavailable"})
-            except Exception:
-                self.reply(500, {"error": "internal", "message": "gateway operation failed"})
+            except Exception as exc:
+                self.refuse(500, {"error": "internal", "message": "gateway operation failed"}, exc)
+
+        def refuse(self, status, payload, exc, reason=None):
+            # A fenced request whose failure still committed a lease extension says so,
+            # so the coordinator counts its lease from this answer.
+            if lease_extended(exc):
+                payload = {**payload, "lease_extended": True}
+            self.reply(status, payload, reason=reason)
 
     server = loopback_server(listen, Handler)
     # Drain admitted requests before closing their adapters or finalizing native objects.

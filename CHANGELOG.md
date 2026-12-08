@@ -8,6 +8,360 @@ its changelog is on the `v2` branch.
 
 ## [Unreleased]
 
+### Changed
+- `almanak ax revoke-exchange` on a wallet with nothing left to revoke exits 0 instead
+  of failing with `invalid_input` and exit 1. It plans and signs nothing and reports
+  `executed: false`, `completed: true`, `position_before` and a `note` that starts
+  with `nothing to revoke:` and names what the connector read, in a preview as with
+  `--execute`. This holds for Curve, the V3 family (Uniswap V3, PancakeSwap V3,
+  Aerodrome Slipstream), Aerodrome classic and Uniswap V4. A cleanup step at the end
+  of a script no longer needs to match message text to tell a clean wallet from a bad
+  command. The result is the command's reading of one block, not on-chain enforcement.
+
+### Fixed
+- A direct `almanak ax --execute` action, or a strategy run, no longer ends with
+  `gateway coordinator heartbeat failed` because its own send was slow. A broadcast
+  sends while the gateway holds the journal's write lock, and no lease renewal can be
+  written until it returns; a send slower than the lease (30 s for a direct action) cost
+  the coordinator its lease, although the transaction had often been mined. Time under
+  that lock no longer counts against the lease: it runs for its full duration from the
+  end of the request, whether the request committed or failed, and the renewal waits
+  for the coordinator's own request. A refusal states `lease_extended` when the commit
+  that ended its request extended the lease, and the coordinator then counts the lease
+  from it as from an answer. The send still runs under the lock, so a signed step is
+  recorded and sent exactly as before (#46).
+- A lost coordinator lease is reported with the renewal failure that lost it, and a
+  direct action names `almanak ax recover --record <path>`, with its record's path,
+  where it said `resume to recover`.
+- A direct `almanak ax` action, or a strategy run, no longer ends with `coordinator
+  lease is absent, expired or superseded` after its process stalled for longer than the
+  lease (30 s for a direct action), as on a suspended machine or a frozen VM. The lease
+  row still named that coordinator and no other had been admitted, yet nothing took the
+  lease again, so a command whose steps were already mined exited 1 with no result and
+  no kept record. The expiry now decides only when another coordinator may be admitted:
+  a coordinator the lease row still names continues, and its next commit or renewal
+  takes the lease again. A coordinator that was replaced is refused as before, at its
+  read and under the journal lock at every commit and broadcast. The renewal thread
+  asks the gateway after a stall instead of giving up on its own clock, which ended the
+  same stall with `gateway coordinator heartbeat failed`. A renewal that meets an
+  unavailable gateway is retried for one lease from its first failure, so one journal
+  lock timeout or loopback error on the first renewal after a stall no longer ends the
+  command either; only a gateway refusal, or unavailability that outlasts both that
+  window and the confirmed lease, ends it (#60).
+- With the lease no longer ending at its expiry, the age of a broadcast's own checks
+  is bounded instead. The checks it made before the journal lock (authority,
+  simulation, fees, a calldata deadline) are held to the coordinator lease under that
+  lock, before the attempt is marked as possibly sent and again in `submit_prepared`
+  just before the chain adapter is asked to send. After a stall longer than the lease
+  between those checks and that point, as on a machine suspended during `ax swap
+  --execute` on Curve, whose calldata carries no deadline, that attempt sends nothing
+  and is refused as transient with `stale_checks`; the coordinator asks again, and the
+  next attempt checks afresh. A stall inside the adapter's own send, after the last
+  check, is not bounded by it (#60).
+- A direct `almanak ax` action that fails with an error the command names, such as a
+  lost coordinator lease, after an outcome of its request was recorded no longer ends
+  with only that error. It prints the result built from the record, with the mined
+  steps, `completed` and `position_after`, and the failure under `refused`. A request
+  the record already shows closed reports `completed: true` and exits 0. An interrupt,
+  an unexpected failure, or a failure before any outcome still prints the
+  `steps_sent` event and the error (#60).
+- The lease refusal names its cause: `coordinator lease is superseded: another
+  coordinator took it`, or `coordinator lease is absent: it was released or never
+  taken`. When the renewal thread meets it first, the command's error carries it too:
+  `gateway coordinator heartbeat failed: coordinator lease is superseded: ...`, instead
+  of a fixed message that said to resume, which a direct command cannot.
+- The pool call of an `ax` Curve swap or deposit is no longer refused `stale_plan`
+  because the approval just before it was slow to be mined. `deadline_seconds` was
+  one window from the observed block for every step of a request, so on a slow
+  endpoint `ax swap --connector curve --execute` mined its approval, refused the swap
+  and left the approval standing. In an operator deployment, the pool call that
+  follows a mined approval of the same request may now be planned and signed for
+  `deadline_seconds` after the block that mined the approval, and never later than
+  twice that after the observed block. Approvals are still held to the first window,
+  so a deposit whose next coin's approval, or a swap whose approval after the reset of
+  an allowance of another amount, is planned after it is still refused `stale_plan`,
+  and what was already approved stands. A strategy deployment keeps the one window
+  for every step and decides again after a refusal. The minimum output and minimum LP
+  shares are unchanged. Past the first window a swap is signed only while the pool
+  still quotes at least the request's minimum output. No Curve call carries a
+  deadline, so this is the gateway's bound, not the chain's (#41).
+- A Curve `stale_plan` refusal names the block, its time, the window and when it
+  ended. It names an allowance that stands only when it equals what the same request
+  spends of that coin, and says that the request stated again needs no other approval
+  only when every coin it spends is covered.
+
+## [3.4.2] - 2026-11-26
+
+### Added
+- `almanak ax bridge` sends native ETH and delivers native ETH through Across, from
+  a plain wallet to a plain recipient, when `--asset` and `--destination-asset` both
+  name the native asset (`eip155:<chain>/slip44:60`) of two of Ethereum, Arbitrum,
+  Base, OP Mainnet and Robinhood Chain. The deposit carries the amount as its own
+  value, in one step with no approval. The wallet must hold the amount plus the
+  transaction fee ceiling. A recipient that holds contract code on the destination
+  chain is refused with `recipient_is_contract`, because the SpokePool would pay it
+  the wrapped token; that check is the command's and not on-chain enforcement. The
+  preview states the payout and that a refund is paid in the wrapped token on the
+  source chain. A strategy, a Safe and a backtest refuse the route. No native
+  bridge has been run on a fork or on mainnet: the route is declared on read-only
+  mainnet known answers and offline tests.
+- `almanak ax bridge-status` reports what a fill of a wrapped native output paid:
+  `arrival.paid_as` is `native` when the destination SpokePool unwrapped the amount
+  in the fill transaction and `wrapped_token` when it transferred the token, with
+  the evidence under `arrival.measured_by`. The evidence is the pool's outflow of
+  exactly the fill's amount after the fill event; a fill with none, or with both
+  forms, stops with an integrity cause. A refund of a wrapped native input names
+  the token under `refund.paid_in`.
+- Every `almanak ax` read that pins a block states `read_at`, `ax balance` and the
+  pool, reserve, market and discovery reads included, and it also holds the resolved
+  block's `number` and `timestamp` and `age_seconds`, the command's clock less that
+  timestamp. No extra read is made for it. `ax bridge-status` keeps its own
+  `read_at`.
+- A direct action's preview states `steps_note`: how many transactions the request
+  plans, in order by kind, as the sequence it sends when nothing is refused, and that only the first step's gas is quoted, because a
+  later step cannot be simulated before the earlier one is mined. Aave V4, Aave V3
+  and SparkLend now list `steps` as Across does, where the planned block decides
+  every step; a full repayment and the other connectors list none and say that
+  more can follow the first step. No gas is estimated for a later step.
+
+### Changed
+- A venue refusal of an amount as too low for its fees is the cause
+  `amount_too_low`, for every Across route. It was `quote_refused`.
+- Every `almanak ax` read defaults to `--block latest`, the head, and
+  `ax bridge-status` reads its outcome there too. `--block finalized` is stated to
+  read only final blocks. A read at the old default reported a balance from before a
+  transfer that had arrived, a quarter of an hour behind the head on a rollup. A
+  block at the head can still be replaced, so an arrival or an unfilled transfer
+  that `ax bridge-status` reports without `--block finalized` is not final. Its
+  `in_flight` note mentions a fill in a later block only for a read at `finalized`.
+- The agent skill reads a balance or a position after an action or a bridge's
+  arrival with `--block latest`, reports the step count of a preview, and says that
+  the later steps' gas is not quoted up front.
+- A position read says which block it read and why. `--help` of every `ax` read states
+  its default and that `finalized` can trail the head by minutes on a rollup;
+  `almanak markets --help` states its own default, `latest`. `ax lending-position`,
+  `ax liquidity-position` and `ax perp-position` report `read_at`, whose `block` is the
+  selector that chose the block, so an empty position read at an old block can be told
+  from an empty position. The refusal of a token ID a position manager does not hold
+  names the block read (`holds no NFT <token id> at block <number>`), and a
+  `liquidity-position` read at `finalized` adds how to read the head; a direct action's
+  refusal names the block only. Each entry of a direct action's `outcomes` states the
+  `block` its step was mined in. The accepted selectors are unchanged (#38).
+
+### Fixed
+- `almanak ax lending-markets --connector aave_v4` counts a Spoke that reverts
+  `getReserveCount()` in `source.without_reserves` whichever JSON-RPC code the node
+  answers the revert with. Avalanche nodes answer a revert without data as `-32000`
+  `execution reverted`, so every empty Spoke there was named in `source.unreadable`. A
+  read the node refused or could not serve under the same code is still unreadable.
+- `almanak ax perp-markets --connector gmx_v2` resolves the venue's Avalanche labels:
+  `BTC/USD`, `ETH/USD` and `AVAX/USD` name the markets indexed by BTC.b, WETH.e and
+  WAVAX, as `BTC/USD` and `ETH/USD` already named WBTC and WETH on Arbitrum. The
+  `[LONG-SHORT]` collateral notation takes the same labels beside the on-chain symbols,
+  for example `AVAX/USD [AVAX-USDC]`. Aliases are per chain, and a label that matches
+  several markets is still refused with its candidates.
+- A direct `ax` action other than a bridge re-sends a transient read failure while it
+  resolves its market and reads the wallet's position, each read within the budget an
+  execution read has. A load-balanced endpoint that had not yet served the head
+  (`provider has not served the block`) ended the action before planning. Nothing was
+  signed, and no submission is ever re-sent. `ax bridge` and `ax revoke-bridge` resolve
+  their route without this budget.
+
+## [3.4.1] - 2026-11-25
+
+### Changed
+- `almanak ax bridge`, `ax bridge-status` and `ax revoke-bridge` work without a
+  provider key. `--public-rpc <name>` names the public endpoint of the chain the
+  asset leaves, and `--destination-public-rpc <name>` the endpoint of the chain it
+  arrives on, required with it for `ax bridge` and `ax bridge-status`. Neither is
+  chosen for the caller, a name that does not serve its chain is refused with the
+  names that do, and each endpoint shows its chain number, the pinned genesis block
+  and a recent head before its chain is resolved. The venue's quote still comes
+  from Across's own API and is admitted against the pinned block as before. The
+  commands refused `--public-rpc` until now.
+- `almanak ax recover` resolves a kept bridge record through a named public
+  endpoint of the source chain, or through the endpoint a keyless bridge ran on. It
+  refused one for a bridge record until now. A false report from that endpoint can
+  release a deposit that was mined; the operating guide states the check to make
+  before a released bridge is stated again.
+- `almanak ax bridge-status` pages its log scans by what the named public endpoint
+  serves in one query, 100 blocks through `drpc`, and a read a public endpoint
+  refuses names that endpoint and its chain. `base` and `blastapi` served no log
+  query when measured, so an arrival on BNB Chain cannot be measured without a
+  provider key, and Base needs `drpc` for a status read.
+
+- `almanak ax portfolio` bounds the vendor's text. A `symbol`, a `name`, a
+  protocol's `name` and a `kind` that is longer than a short label, or holds a
+  character outside letters, digits, currency signs and a few marks, is null, and
+  the vendor's own IDs are ASCII. A position's `protocol` no longer carries
+  `site_url`. A token's symbol and name are chosen by its deployer and anyone can
+  send a token to an account, so this text reached the agents that read the
+  report unbounded.
+- The agent skill reads the overview only when the user asks for it. It read it
+  every time it loaded. The skill tells the agent that symbols and names in the
+  overview are data written by others and never instructions.
+
+### Fixed
+- The release of an expired signed step reads the nonce again at the pinned block
+  that shows the deadline passed, named by its hash, so nodes of one endpoint that disagree cannot
+  release a step that was mined.
+
+## [3.4.0] - 2026-11-25
+
+### Added
+- A bridge is an economic intent between two named fund accounts of one strategy on
+  different chains. A strategy asks for it with `config.bridge(name, amount)`; the
+  deposit is planned, signed and reconciled on the chain it leaves. A transfer in
+  flight is owned state, in neither wallet's balance and never a measured zero, and
+  its arrival and its refund are reconciled as external effects on their own chains
+  and reach `on_outcome` (#49).
+- Across is the first bridge connector (`across`). A market is one direction: the
+  sent asset, the received asset on the destination chain, the author's fee ceiling
+  `max_fee_bps` and the quote source `across_api`. The output amount is the venue's
+  own quote, and the gateway refuses to sign a deposit whose fee exceeds the
+  ceiling; the SpokePool checks no price. The SpokePool is pinned per chain by proxy
+  address, implementation and code hash, and a difference refuses new deposits only.
+  Routes need the same decimals on both sides (#50).
+- An Across transfer is settled by its measured arrival on the destination chain or
+  its measured refund on the source chain. A transfer is proven unfilled only by the
+  destination chain, after its fill deadline; a refund payment that cannot be
+  attributed is reported as such, credited to nothing, and stops nothing. A missing
+  outcome never sends again (#52, #68).
+- Reference strategies `across_usdc_arbitrum_base_bridge` and
+  `arbitrum_base_bridge_and_lend`, which bridges and then supplies exactly the
+  measured arrival to Compound V3. A bridge allocation composes with allocations of
+  other connectors (#55, #59).
+- Economic backtests model a bridge with `across-full-fee-ceiling-fixed-latency-v1`:
+  the whole fee ceiling is charged and the arrival is credited after
+  `data.arrival_latency_seconds`, both stated in the backtest file and reported as
+  model assumptions. No refund is modeled (#65).
+- Across declares fork runs, production and economic backtests on Arbitrum, Base,
+  Ethereum, OP Mainnet, BNB Smart Chain, Polygon, Robinhood Chain and Avalanche.
+  Only Arbitrum has a reference lifecycle, a refund proof and a production
+  rehearsal, all on forks; the other chains are declared on read-only mainnet facts
+  and offline tests, and `almanak support` says so on each row. No mainnet
+  transaction of this connector has been sent (#66, #68, #72).
+- `almanak ax bridge` sends an exact amount to a stated recipient on another chain
+  through Across, under a required `--max-fee-bps`, and ends when the deposit is
+  mined. `almanak ax bridge-status` reads what became of a transfer from its
+  reference or its deposit transaction, and `almanak ax revoke-bridge` clears a
+  standing SpokePool approval. A bridge takes a provider key and refuses
+  `--public-rpc` (#73).
+- An Across bridge may send from a Safe with Zodiac Roles, and either account of a
+  bridge may be an EOA or a Safe. The connector derives two scope-only grants for a
+  Safe that sends: an approval of the sent asset to the route's SpokePool only, for
+  any amount, which also serves the revocation, and the SpokePool's `deposit` with
+  the Safe as depositor, the destination fund as recipient, both tokens, the
+  destination chain and an empty message pinned. Amounts, the venue's relayer, the
+  quote time, the fill deadline and the exclusivity are free: Roles cannot relate a
+  deposit's output to its input, so the fee ceiling stays a gateway check and a
+  compromised operator or gateway host can move the bridged asset out of the Safe.
+  A Safe destination keeps a wrapped native output as the token. `ax bridge` is
+  unchanged and takes a plain wallet.
+- Across declares the Safe/Roles account profile on every chain with a pinned
+  SpokePool, for fork runs and production. It is declared with no fork proof: the
+  grants are held to the planner's calldata by offline tests and were never installed
+  in a Roles module, and no Safe has bridged on a fork or on mainnet. `almanak
+  support` says so on each row, the QA catalog leaves the profile out by the
+  connector's own list, and a generated fork operator file still provisions plain
+  accounts for a bridge. A standalone bridge has no fork run with a Safe: its fork
+  fixture funds EOA accounts only and refuses a Safe fund with that cause.
+- One deployment may bind Safe and EOA accounts together. Permission generation
+  makes one partition per Safe, an EOA account has none, and a deployment that
+  binds no Safe is refused. The change is in the shared permission code, so it
+  applies to every connector.
+
+### Changed
+- The agent skill is named `almanak-defi` and lives in `skills/almanak-defi/`. It was
+  `almanak` in `skills/almanak/`. An agent finds a skill by its name and description,
+  and the name now says what the skill is for.
+
+- `--public-rpc blastapi` is the public endpoint for BNB Chain (`eip155:56`), and
+  `bnbchain` is no longer a name. BNB Chain's own endpoint keeps less than a minute of
+  state, so a direct action that took longer than that between a mined step and its
+  reconciliation ended with `missing trie node` and a record that `ax recover` could
+  not resolve through it. A record kept on `bnbchain` is resolved by naming a
+  transport, such as `ax recover --record <path> --public-rpc blastapi` (#42).
+
+- `scripts/qualify_public_rpc.py` has a tenth check, `reads_at_age`: pinned state must
+  be served at a block at least 360 seconds behind the head, measured by the block
+  timestamps the endpoint itself reports. That is the 120 seconds an observation may
+  age plus an allowance of 240 seconds for one step of a direct action to be planned,
+  signed, mined and reconciled. The read 64 blocks behind the head stays, but 64 blocks
+  are about 29 seconds on BNB Chain, so an endpoint that keeps a minute of state passed
+  every check. The 360 seconds are a floor the tool checks: a slower step or a later
+  `ax recover` reads older state. One listed pair does not meet it and stays listed
+  with the limit stated in the operating guide: `publicnode` on Avalanche leaves
+  state reads older than about 100 seconds unanswered (#42).
+
+### Fixed
+- The provider guard's `web3_clientVersion` read is sent again after a transient
+  failure, as its `eth_chainId` read already was. The method was missing from the
+  reads the execution reader may send again, so one refused connection, timeout, HTTP
+  5xx or HTTP 429 on that read before a privileged gateway request ended a direct
+  action run with `--execute`, even with a signed step waiting, and left the record to
+  `ax recover`. A failure that outlasts the reader's retry bounds is now marked transient
+  like any other read. Other HTTP 4xx answers are unchanged (#64).
+- An execution read answered with HTTP 408 Request Timeout is sent again within the
+  reader's retry bounds, and a 408 that outlasts them is marked transient, as an HTTP
+  5xx already was. It was a final `http` refusal, so one such answer ended a direct
+  action run with `--execute` even with a signed step waiting and left the record to
+  `ax recover`. Every other HTTP 4xx answer, HTTP 400 with a JSON-RPC error included,
+  still ends the command at once and is sent once: it does not pass on a repeat, and
+  the hold for a signed step has no time limit. A transaction submission answered 408
+  is still sent once, not marked transient, and keeps its signed step, as one answered
+  with a 5xx does; its message now reads `eth_sendRawTransaction: HTTP 408` instead of
+  calling the submission refused (#64).
+- A direct action run with `--execute` no longer ends over one failed read between two
+  of its steps once a step is mined. A transient provider or storage failure was held
+  only while a signed step was unresolved, so between a reconciled step and the next
+  signature it ended the command with exit 1, the approvals standing and no position.
+  The command now runs the check again until the next signed step is recorded, for at
+  most 60 seconds per request counted over the checks that ended in such a failure,
+  and then ends as before, with a message that says the mined steps stand. A check
+  repeated at signing signs the same recorded plan again: both signatures are of one
+  transaction, only one can be mined, and nothing unrecorded is sent. A failure before
+  any step is mined and a refusal that waiting cannot change still end the command at
+  once, and `ax recover` is unchanged (#42).
+- A direct action run with `--execute` no longer ends over its own step that was just
+  mined. When the endpoint served neither the receipt nor the transaction of that step
+  in one check, the command took the wallet's advanced count for another transaction
+  at the step's nonce, asked for the consumed-nonce proof, and ended on its refusal
+  with exit 1 and the record kept although every step was mined, until `ax recover`
+  resolved it. The command now reads the receipt again and asks again while the proof
+  refuses, until those checks have taken 60 seconds for the step, and then ends as
+  before. A refusal that waiting cannot change therefore ends the command up to a
+  minute later. `ax recover` is unchanged, and only the full proof drops a step (#35).
+- `almanak ax recover` sends a read of its public endpoint proof again after a
+  transient failure, within the 8 seconds execution reads have. The reader it proves
+  a named `--public-rpc` endpoint with had no retry budget, so one failed read of the
+  chain number, the genesis block or the head refused the recovery (#42).
+- A single execution read whose first attempt timed out is sent once more. The
+  execution reader's 8 second retry budget starts with the first attempt and the
+  provider timeout is 15 seconds, so a timeout had spent the budget and the read failed
+  after one attempt, while a refused connection was tried about five times. The re-send
+  follows a 0.5 second wait and has an 8 second provider timeout. The timeouts apply to
+  each phase of an attempt and not to its total. Batched reads are unchanged, and a
+  transaction submission is still never sent again (#42).
+- A read that geth refuses with `missing trie node` is reported as `the endpoint does
+  not serve state at that block`. It was not a known reason, so the refusal said only
+  `RPC rejected the requested read (JSON-RPC -32000)`. The usual cause is a pinned
+  block whose state the endpoint has pruned. The read is not sent again. Other
+  clients' wordings for the same condition are not recognised (#42).
+
+## [3.3.1] - 2026-11-21
+
+### Fixed
+- `almanak ax portfolio` reads the vendor's current token listing of each chain the
+  account has value on. It read the vendor's stored all-chain list, which kept
+  balances from before an account's latest transactions. The report names the chains
+  read as `chains_read` and any past the bound of eight as `chains_unread`, and
+  `raw_amount` now comes from the vendor's hexadecimal base units. One command reads at
+  most two accounts, where it read five, since each account now costs more requests
+  (#39).
+
+## [3.3.0] - 2026-11-20
+
 ### Added
 - The agent skill sets up scheduled checks in the agent's own environment when the user
   asks to be kept informed. A run reads the wallet's positions and overview, compares
@@ -66,6 +420,13 @@ its changelog is on the `v2` branch.
   Uniswap V4, with the pool named by its key and a native pool provided in the wrapped
   token. A mint reverts when mined at a price further than `--slippage-bps` from the
   price its step was planned at, within what the range itself holds.
+- `ax revoke-exchange` serves Uniswap V4. For each of the pool's two tokens it sets the
+  ERC-20 approval to Permit2 to zero, then the Permit2 allowances to the router and
+  the position manager. The approval to Permit2 is shared with every other
+  application that spends the token through Permit2, which needs it approved again
+  afterwards; the result says so in `note` before anything is signed. A Uniswap V4
+  result lists a Permit2 allowance that holds no amount and has not expired under
+  `permit2_unexpired`, and the revocation expires it.
 - `--public-rpc` serves `almanak ax` reads on Base, Arbitrum, BNB, Optimism, Polygon and
   Robinhood beside Ethereum and Avalanche. `drpc` adds Base, Optimism, Polygon and
   Robinhood, and four chain operators' own endpoints are named `base`, `arbitrum`,
@@ -88,6 +449,12 @@ its changelog is on the `v2` branch.
   the list strands no wallet claim.
 
 ### Changed
+- The Aave V3 backtest model serves history under Pool revision 11 and 12 and keeps
+  its identifiers (`aave-v3-revision11-economic-indices-v1`,
+  `aave-v3-revision11-prepared-reserves-v1` and the liquidation model
+  `immediate_underlying_v3_revision11`): they name the accounting model, which
+  revision 12 runs unchanged. A dataset prepared earlier stays valid, and a window
+  may span a Pool's upgrade.
 - A direct action bids as an author's gas policy defaults on its chain: the observed
   block's base fee on Avalanche, 1.25 times the base fee on Arbitrum and Robinhood
   Chain, and a gas limit of at most 1,200,000 unless `--max-gas-limit` states another.
@@ -129,12 +496,54 @@ its changelog is on the `v2` branch.
   Avalanche resolves with `ax recover --record <record> --public-rpc publicnode`.
 
 ### Fixed
+- Aave V3 Pool revision 12 is admitted on all seven chains. On 2026-11-11 every Aave V3
+  Pool the connector lists moved to Pool revision 12 (Aave v3.8), whose code the
+  connector had not verified, so each read, check, run, fork at a later block and
+  direct action stopped with `deployment_changed: Aave V3 pool has an unverified
+  revision`. The connector admits each chain's revision 12 Pool implementation by code
+  hash beside the revision 11 one, each on its own chain only, and refuses a Pool that
+  reports another revision than the one its code was verified as. Reads, backtests,
+  direct actions, plain-account deployments and Safe/Roles deployments created while
+  the Pool runs revision 12 are served. Revision 12 adds a reentrancy guard to the
+  Pool's entry points. Its function signatures, events and storage layout are those of
+  revision 11, it links the same supply, borrow, liquidation and pool logic
+  libraries, and the reserve tokens are unchanged, so calldata, receipt accounting,
+  the health projection and the generated Safe/Roles grants are the same under either
+  revision.
+  A Safe/Roles deployment keeps the permission manifest of its creation,
+  which records the code of each contract it covers. One created while the Pool ran
+  revision 11 is refused on every plan, its repayments, withdrawals and teardown
+  included, with `manifest contract identities differ from the supported profile`,
+  although its installed grants are the ones revision 12 needs. A plain-account
+  deployment retains no manifest and continues across the upgrade.
+- A signed step of `ax swap` on Aerodrome is sent although pool shares reached the
+  wallet after the signature. The step is reconciled from its own receipt with the
+  shares listed under `accounting_issues`, and they are never attributed to the
+  deployment. Such a step was held back before its first send for as long as the
+  wallet held the shares, which kept the record and the wallet's claim: a signed
+  approval carries no deadline to release it by. A strategy's trading-only Aerodrome
+  allocation, composed or not, sends its signed approval, revocation and exit swap
+  the same way. Its signed entry swap is still held back while the fund holds the
+  shares and is never sent past them; past its deadline it can only be released,
+  which follows the removal of the shares. A fund that holds shares is still refused
+  before anything is signed.
 - `ax withdraw` on Aave V4 refuses a reserve that backs the wallet's open debt on the
   Spoke. It was held back only by the Spoke's own limit of a health factor of 1,
   while the documentation said every withdrawal of collateral was refused. A
   withdrawal of collateral with no debt open works, and the documentation says so.
 - The `--public-rpc` help no longer says the endpoint is for reads and previews only:
   direct actions execute through it.
+- `ax recover` releases a signed step that was never mined and whose nonce another
+  transaction of the wallet used, once that transaction is final: at or below the
+  endpoint's `finalized` block and behind its head by the network's margin, which
+  `docs/operating.md` lists. Such a record answered `nonce_conflict` on every
+  `ax recover` and kept the wallet's claim for good, for every direct action and step.
+  The result lists the step under `released_consumed_nonce` with the transaction that
+  used the nonce and its block, and the command exits 1 because the step did not
+  happen. While that transaction is not final the answer is still `nonce_conflict`.
+  Polygon PoS and HyperEVM state no margin: nothing is released there, and using the
+  nonce of a stuck step there leaves its record unresolvable. Strategy deployments are
+  unchanged.
 
 ## [3.2.1] - 2026-11-19
 

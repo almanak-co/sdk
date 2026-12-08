@@ -24,6 +24,7 @@ CONNECTOR_IDS = (
     ConnectorId("curve"),
     ConnectorId("gmx_v2"),
     ConnectorId("hyperliquid"),
+    ConnectorId("across"),
 )
 
 
@@ -76,6 +77,14 @@ def connector_for(config):
         from almanak.connectors.hyperliquid.connector import connector as hyperliquid
 
         return hyperliquid()
+
+    from almanak.connectors.across.fork import ForkConfig as AcrossForkConfig
+    from almanak.connectors.across.models import Parameters as AcrossParameters
+
+    if isinstance(config, (AcrossParameters, AcrossForkConfig)):
+        from almanak.connectors.across.connector import connector as across
+
+        return across()
 
     if isinstance(config, (CurveParameters, CurveForkConfig)):
         from almanak.connectors.curve.connector import connector as curve
@@ -141,6 +150,10 @@ def connector_from_wire(config):
         return composed()
     if kind not in tuple(map(str, CONNECTOR_IDS)):
         raise ValueError("unsupported connector discriminator")
+    if kind == "across":
+        from almanak.connectors.across.connector import connector as across
+
+        return across()
     if kind == "gmx_v2":
         from almanak.connectors.gmx_v2.connector import connector as gmx
 
@@ -225,6 +238,10 @@ def author_configuration_from_json(value):
         from almanak.connectors.compound_v3.fork import ForkConfig as CompoundForkConfig
 
         return CompoundForkConfig.model_validate_json(value)
+    if kind == "across":
+        from almanak.connectors.across.fork import ForkConfig as AcrossForkConfig
+
+        return AcrossForkConfig.model_validate_json(value)
     if kind == "aerodrome":
         from almanak.connectors.aerodrome.fork import ForkConfig as AerodromeForkConfig
 
@@ -270,9 +287,14 @@ def checkpoint_from_json(value):
     wire = json.loads(value)
     codec = connector_from_wire(wire["config"]).codec
     if wire.get("schema_version") in codec.legacy_schemas:
+        connector = wire["config"].get("connector", "composed")
         raise ValueError(
-            "historical checkpoint is audit-only; execution requires its current codec"
+            f"historical checkpoint is audit-only; execution requires its current codec "
+            f"({connector} schema version {wire['schema_version']} is no longer restored)"
         )
+    from almanak.connectors.across.settlement_types import refuse_earlier_pages
+
+    refuse_earlier_pages(wire.get("external_scans", ()))
     return codec.checkpoint.model_validate_json(value)
 
 

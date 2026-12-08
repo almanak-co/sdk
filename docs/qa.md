@@ -34,12 +34,13 @@ the manifest changes. `make qa-daily` runs it first.
 Use a new output directory for each invocation. Existing output is never reused
 as evidence for a new run. Plan mode performs no provider calls. Linux needs
 Anvil and working Bubblewrap/unprivileged namespaces. macOS uses sandbox-exec;
-Full QA runs locally with retained evidence. Hosted CI runs lint, types, the
-offline suite with evidence-dependent modules skipped, the CRAP gate over that
-reduced coverage scoped to the functions a pull request changed, the 87%
-statement coverage floor over the whole `src/` directory from that same reduced
-coverage, and CLI smoke
-checks on Linux and macOS; it does not run the full QA suite. The
+Full QA runs locally with retained evidence. On a pull request, hosted CI runs
+lint, types, only the test modules the pull request added or modified with
+evidence-dependent modules skipped, the CRAP gate for the functions it changed
+on the coverage of those modules alone, and CLI smoke checks on Linux and
+macOS. It runs neither the rest of the offline suite nor the 87% statement
+coverage floor, which `make test` and `make crap` cover locally; the whole
+offline suite runs hosted on release tags only. The
 `Fork Qualification` workflow (`.github/workflows/fork_qualification.yml`) runs
 the discovered fork lifecycle and, where the checked-out connectors declare
 production EOA support, the production rehearsal for named references on hosted
@@ -84,7 +85,12 @@ revisions. Backtest mode is an explicit field checked against the declared model
 not inferred from its revision label. Required support comes from the existing
 connector composition.
 Adding a supported chain, profile, action or model without a proof fails plan
-validation. Every discovered strategy needs a catalog mapping. Supplemental
+validation. Two exceptions hold for Across alone, each from the connector's own
+list in `almanak.connectors.across.support`: the chains no reference sends from
+(`declared_without_proof`), and the Safe/Roles account profile on every chain
+(`profiles_without_proof`), which is declared with no fork run. The catalog
+leaves those obligations and cases out by name and owes the EOA profile of the
+Arbitrum cell in full. Every discovered strategy needs a catalog mapping. Supplemental
 model tests are labeled component proofs; they are not additional strategy
 lifecycles.
 
@@ -195,8 +201,10 @@ Selection. `scripts/ci/cell_qa_matrix.py` selects every catalog case whose
 obligations name the connector on the chain, which are the cases the proof
 ledger maps to the cell. The `fork` and `backtest` lanes run by default and the
 `pytest` lane can be added. The `offline`, `faults` and `blocked` lanes are
-refused: the offline gate needs the retained evidence tree, `fork/faults` runs
-every connector's fault suite, and a candidate blocker cannot pass. A selected
+refused: the offline gate needs the retained evidence tree, the `faults` cases
+run through the local bench (`fork/faults` is every connector's fault suite, and
+a cell's own fault case, such as the Across revoke proof, is dispatched with the
+`nodes` input instead), and a candidate blocker cannot pass. A selected
 cell case outside the chosen lanes stays listed as not run. The reverse-fault
 entries are the reversal tests in `tests/fork/test_*reversal*.py` that are
 parametrized by one of the cell's references, or whose module declares it as
@@ -288,6 +296,32 @@ refuses an empty selection and a declared cell that no reference exercises.
 Keeper-settled GMX references are selected like any other and replay their
 signed reports from the pinned copies. At most 24 references run at once.
 
+Each reference runs at the block its fork operator file pins. The Aave V3
+references pin blocks where every Pool runs revision 11, so this workflow does not
+exercise Pool revision 12, which every listed Pool has run since 2026-11-11.
+Revision 12 is rehearsed locally with `--fork-env`, at blocks after the upgrade:
+`tests/fork/test_ax_pool_lending.py` runs every direct action on all seven chains,
+and `test_aave_v3_lifecycle_at_pool_revision_12` in
+`tests/strategy_fork/test_strategies.py` runs the Safe/Roles reference lifecycle
+from a copy of the operator file with only the anchor moved, on every chain but
+Avalanche. There the reference supplies WAVAX, which the Pool holds above its
+supply cap, so the entry is refused with `supply_cap` and the direct actions
+supply WETH.e instead. Neither rehearsal is hosted Fork Qualification.
+
+Open gates of the Aave V3 cells, on top of the ones every cell shares:
+
+- No Aave V3 cell has a hosted Fork Qualification at Pool revision 12.
+- Avalanche (`eip155:43114`) declares production for `safe_roles`, and its
+  reference `aave_v3_avalanche_lending` cannot enter at any block since the
+  upgrade: the Pool caps WAVAX supply at 12,000,000 and holds about 15,300,000.
+  The cell has no Safe/Roles lifecycle at revision 12, local or hosted.
+- `test_safe_deployment_created_before_the_pool_upgrade_plans_nothing_after_it`
+  in `tests/fork/test_aave_v3_cleanup.py` holds what a Safe/Roles deployment
+  created at revision 11 does once its Pool runs revision 12: the gateway refuses
+  its teardown plan and the approval it held stays. The plain-account case beside
+it revokes and closes. See
+  [the authority check](operating.md#production).
+
 The `select` job summary lists each cell with its references. When a scheduled
 run fails, the `report` job opens the issue "Weekly Fork Qualification failed on
 main", or comments on it if it is open, naming the jobs that did not pass; the
@@ -316,30 +350,51 @@ Without arguments it checks every listed pair, one after another with a pause.
 `--candidate NAME CHAIN URL` checks an endpoint that is not listed, and is not
 combined with `--name` or `--chain`. It prints one JSON report that names hosts
 only and exits 1 when any checked endpoint fails; a wrong command line exits 2
-before any endpoint is opened. The checks drive the SDK's own readers through a
+before any endpoint is opened. A run over the whole list is expected to exit 1 on
+one pair: `publicnode` on Avalanche fails `reads_at_age` in most runs and stays
+listed, as the operating guide states. The checks drive the SDK's own readers through a
 sample of the reads an observation and a direct action make. They do not cover
-every method a connector calls:
+every method a connector calls, and the state they ask for is a floor, not the
+oldest state a command can read:
 
 | Check | What the endpoint must serve |
 | --- | --- |
 | `identity` | The proof every public read asks for: the chain number, the pinned genesis block and a head no older than 120 seconds. Nothing else runs when it fails. |
 | `production_guard` | What a direct action verifies before each privileged step: an HTTPS endpoint, the chain, a client that is not a test node and the genesis again. |
-| `reads_at_finalized`, `reads_at_latest`, `reads_at_number` | Call, code, storage and balance reads that name the block's hash with `requireCanonical`, at the default `finalized`, at `latest` and at a numbered block 64 behind the head. A probe call returns the block timestamp the provider's EVM saw, which must be the pinned block's. |
+| `reads_at_finalized`, `reads_at_latest`, `reads_at_number` | Call, code, storage and balance reads that name the block's hash with `requireCanonical`, at `finalized`, at the default `latest` and at a numbered block 64 behind the head. A probe call returns the block timestamp the provider's EVM saw, which must be the pinned block's. |
+| `reads_at_age` | The same reads at a block at least 360 seconds behind the head. A direct action reads its observation again at the observation's block and reconciles a mined step at the receipt's block, so it needs state that old: the 120 seconds an observation may age, plus an allowance of 240 seconds for one step to be planned, signed, mined and reconciled. The result states the block and its `age_seconds`. |
 | `submitter_state` | The head by its number, no older than an action accepts, and the same nonce at `latest` and `pending`. |
 | `fee_quote` | The fee quote of a direct action: gas estimated at the pinned block's hash, a one-block fee history with one reward percentile and the base fee the chain's policy bids on (the next block's, or the observed block's on Avalanche), and the node's gas price on BNB. |
 | `op_fees` | On Base and Optimism, the pinned GasPriceOracle and L1Block revisions and their fee parameters. |
 | `receipts` | A mined transaction and its receipt with the fields reconciliation reads, on a block that is canonical by number, and `null` for a transaction hash the provider does not know, as a transaction that is not mined yet answers. |
+
+`reads_at_age` measures age by the block timestamps the endpoint itself reports,
+not by a block time stated for the chain. It reads the block 64 behind the head,
+estimates from the two timestamps how many blocks make 360 seconds, and reads that
+block's header. A block whose timestamp is 360 to 420 seconds behind the head's is
+taken; otherwise the estimate is corrected from the timestamps read so far, for at
+most six header reads, and the youngest block found that is old enough is used. On a
+chain with very uneven block times that block can be much older than 420 seconds, so
+an endpoint that keeps only a little more than the floor can fail there. An
+endpoint that keeps less state fails the check with the reader's refusal, for a
+geth node `the endpoint does not serve state at that block`.
+
+The 360 seconds are a floor the tool checks, not a promise. The allowance is a
+stated figure: steps on BNB Chain over a slow link were measured at 144 to 190
+seconds. A step that takes longer reads older state, and `ax recover` reads a kept
+record's blocks whenever it is run, which can be hours later. A listed endpoint can
+refuse those reads.
 
 A refusal is reported in the SDK's own words, never the provider's, and an answer
 of the wrong shape fails its check as `malformed`. Each failed check carries
 `rate_limited` and `transient`. An endpoint whose only failures are rate limits is
 checked again after a pause, up to `--attempts` times; one that stays rate limited
 fails. `transient` is the reader's own mark on a failure it re-sent until its
-bounds ran out, such as a transport failure or an HTTP 5xx; the tool reports it
-and does not retry it. A refusal the reader does not classify as transient, such
-as an HTTP 408 or a provider's own error code, is reported as definite even when
-the next run passes. Read a single failure with that in mind, and run the tool
-again before changing the list. Whether an endpoint accepts a submitted
+bounds ran out, such as a transport failure, an HTTP 5xx or an HTTP 408; the tool
+reports it and does not retry it. A refusal the reader does not classify as
+transient, such as an HTTP 403 or a provider's own error code, is reported as
+definite even when the next run passes. Read a single failure with that in mind,
+and run the tool again before changing the list. Whether an endpoint accepts a submitted
 transaction is not checked, because the tool sends none.
 
 ## Local evidence and scheduling

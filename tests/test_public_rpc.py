@@ -4,11 +4,13 @@ Offline: no test here opens a connection. The endpoints themselves are exercised
 running the commands against them, which is not part of this suite.
 """
 
+import json
 import re
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from almanak import ax, ax_actions
@@ -292,7 +294,7 @@ def proofs(monkeypatch):
     steps = []
 
     class Opened:
-        def __init__(self, chain, endpoint):
+        def __init__(self, chain, endpoint, **options):
             steps.append(("open", str(chain.chain_id), endpoint))
 
         def __enter__(self):
@@ -382,6 +384,41 @@ def test_a_named_public_endpoint_that_fails_its_proof_resolves_nothing(monkeypat
     assert proofs[-1] == "closed"
 
 
+def test_the_recovery_proof_re_sends_a_read_that_failed_for_a_moment(monkeypatch):
+    """The reader `ax recover` proves a named endpoint with has the execution budget."""
+    import json
+
+    import httpx
+
+    from almanak.gateway import ethereum
+    from almanak.models import Chain
+
+    sent, waits, budgets = [], [], []
+
+    def handle(request):
+        body = json.loads(request.content)
+        sent.append(body["method"])
+        if len(sent) == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": "0x1"})
+
+    real = ethereum.EthereumReader
+
+    def opened(chain, endpoint, **options):
+        budgets.append(options.get("retry_budget"))
+        client = httpx.Client(transport=httpx.MockTransport(handle))
+        return real(chain, endpoint, client=client, **options)
+
+    monkeypatch.setattr(ethereum, "EthereumReader", opened)
+    monkeypatch.setattr(ethereum, "sleep", waits.append)
+    monkeypatch.setattr(read_endpoints, "verify_public", lambda reader: None)
+    chain = Chain(chain_id=ETHEREUM, environment="mainnet")
+    assert ax_actions.proven_public(chain, "https://public.example") == "https://public.example"
+    assert budgets == [ethereum.EXECUTION_RETRY_BUDGET]
+    # Only reads go through this reader, and the failed one is sent again.
+    assert sent == ["eth_chainId", "eth_chainId"] and waits == [ethereum.BUSY_BACKOFF]
+
+
 def test_recover_takes_one_transport_and_resolves_the_record_through_it(monkeypatch, capsys):
     named = parse("ax", "recover", "--record", "kept", "--public-rpc", "publicnode")
     assert (named.public_rpc, named.env_file) == ("publicnode", None)
@@ -440,7 +477,7 @@ def test_a_preview_on_a_public_endpoint_proves_the_endpoint_before_resolving(mon
     steps = []
 
     class Opened:
-        def __init__(self, chain, endpoint):
+        def __init__(self, chain, endpoint, **options):
             steps.append(("open", endpoint))
 
         def __enter__(self):
@@ -466,6 +503,7 @@ def test_a_preview_on_a_public_endpoint_proves_the_endpoint_before_resolving(mon
         lambda *arguments: pytest.fail("resolved a market from an unproven endpoint"),
     )
     args = SimpleNamespace(
+        ax_command="supply",
         public_rpc="publicnode",
         connector="aave_v4",
         max_gas_price_wei=5,
@@ -477,3 +515,74 @@ def test_a_preview_on_a_public_endpoint_proves_the_endpoint_before_resolving(mon
     with pytest.raises(DataError, match="500 seconds old"):
         ax_actions.action_config(args, request, None, wallet, None, "https://public.example")
     assert steps == [("open", "https://public.example"), "chain", "public", "closed"]
+
+
+@pytest.mark.parametrize(
+    ("error", "resolves"),
+    [
+        # A backend that has not yet seen the head another backend just served.
+        ({"code": -32000, "message": "header not found"}, True),
+        # A refusal is not re-sent.
+        ({"code": -32000, "message": "execution aborted"}, False),
+    ],
+)
+def test_a_direct_action_resolves_its_market_through_a_late_served_head(
+    monkeypatch, error, resolves
+):
+    from almanak.gateway import ethereum
+
+    code_reads = []
+    header = {"number": "0x10", "hash": "0x" + "ab" * 32, "timestamp": "0x6553f100"}
+
+    def handle(request):
+        body = json.loads(request.content)
+        reply = {"jsonrpc": "2.0", "id": body["id"]}
+        if body["method"] == "eth_chainId":
+            return httpx.Response(200, json=reply | {"result": "0x1"})
+        if body["method"] == "eth_getBlockByNumber":
+            return httpx.Response(200, json=reply | {"result": header})
+        assert body["method"] == "eth_getCode"
+        code_reads.append(body["params"])
+        if len(code_reads) == 1:
+            return httpx.Response(200, json=reply | {"error": error})
+        return httpx.Response(200, json=reply | {"result": "0x6001"})
+
+    def resolve_market(reader, request, block):
+        return reader._rpc("eth_getCode", ["0x" + "11" * 20, hex(block.number)])
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    real = ethereum.EthereumReader
+    monkeypatch.setattr(
+        ethereum,
+        "EthereumReader",
+        lambda chain, endpoint, **options: real(chain, endpoint, client=client, **options),
+    )
+    monkeypatch.setattr(ethereum, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        ax_actions, "resolution", lambda connector: SimpleNamespace(resolve_market=resolve_market)
+    )
+    monkeypatch.setattr(
+        "almanak.connectors.direct.binding",
+        lambda connector: SimpleNamespace(
+            positions=lambda reader, block, resolved, *rest: resolved
+        ),
+    )
+    monkeypatch.setattr(ax_actions, "configuration", lambda connector, positions, *rest: positions)
+    args = SimpleNamespace(
+        ax_command="supply",
+        public_rpc=None,
+        connector="aave_v4",
+        max_gas_price_wei=1,
+        max_transaction_fee=1,
+        max_gas_limit=None,
+    )
+    request = SimpleNamespace(chain=ETHEREUM)
+    wallet = {"account": "wallet", "address": "0x" + "ab" * 20}
+    if resolves:
+        config = ax_actions.action_config(args, request, None, wallet, None, "https://rpc.invalid")
+        assert config == "0x6001" and len(code_reads) == 2
+    else:
+        with pytest.raises(DataError, match="eth_getCode"):
+            ax_actions.action_config(args, request, None, wallet, None, "https://rpc.invalid")
+        assert len(code_reads) == 1
+    client.close()

@@ -6,6 +6,7 @@ These schemas are published with the site and versioned with the package.
 
 - [aave-backtest.schema.json](../schemas/aave-backtest.schema.json)
 - [aave-v3-economic.schema.json](../schemas/aave-v3-economic.schema.json)
+- [across-economic.schema.json](../schemas/across-economic.schema.json)
 - [aerodrome-economic.schema.json](../schemas/aerodrome-economic.schema.json)
 - [aerodrome-slipstream-economic.schema.json](../schemas/aerodrome-slipstream-economic.schema.json)
 - [backtest.schema.json](../schemas/backtest.schema.json)
@@ -17,6 +18,7 @@ These schemas are published with the site and versioned with the package.
 - [markets.schema.json](../schemas/markets.schema.json)
 - [markets/aave_v3.schema.json](../schemas/markets/aave_v3.schema.json)
 - [markets/aave_v4.schema.json](../schemas/markets/aave_v4.schema.json)
+- [markets/across.schema.json](../schemas/markets/across.schema.json)
 - [markets/aerodrome.schema.json](../schemas/markets/aerodrome.schema.json)
 - [markets/aerodrome_slipstream.schema.json](../schemas/markets/aerodrome_slipstream.schema.json)
 - [markets/compound_v3.schema.json](../schemas/markets/compound_v3.schema.json)
@@ -34,6 +36,7 @@ These schemas are published with the site and versioned with the package.
 - [positions/aave_v3.schema.json](../schemas/positions/aave_v3.schema.json)
 - [positions/aave_v4.schema.json](../schemas/positions/aave_v4.schema.json)
 - [positions/aave_v4_debt.schema.json](../schemas/positions/aave_v4_debt.schema.json)
+- [positions/across.schema.json](../schemas/positions/across.schema.json)
 - [positions/aerodrome.schema.json](../schemas/positions/aerodrome.schema.json)
 - [positions/aerodrome_slipstream.schema.json](../schemas/positions/aerodrome_slipstream.schema.json)
 - [positions/compound_v3.schema.json](../schemas/positions/compound_v3.schema.json)

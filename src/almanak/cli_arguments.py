@@ -135,10 +135,17 @@ def block(value: str) -> int | str:
     )
 
 
-BLOCK_HELP = (
+BLOCK_FORMS = (
     "block to pin: a decimal block number, 'finalized' or 'latest'; the output"
     " names the resolved number and hash"
 )
+# Each default is stated beside its own parser default below.
+AX_BLOCK_HELP = (
+    f"{BLOCK_FORMS}; default 'latest', the head, which can still be reorganized;"
+    " 'finalized' can trail the head by minutes on a rollup and does not show what"
+    " changed since"
+)
+MARKETS_BLOCK_HELP = f"{BLOCK_FORMS}; default 'latest'"
 
 
 def execution_mode(parser, *, required=False):
@@ -492,12 +499,14 @@ def advanced(products):
     hypercore(commands)
     portfolio(commands)
     from almanak.ax_actions import arguments as operator_actions
+    from almanak.ax_bridge import status_arguments
 
     operator_actions(commands, lending_source)
+    status_arguments(commands)
 
 
 def block_option(command):
-    command.add_argument("--block", type=block, default="finalized", help=BLOCK_HELP)
+    command.add_argument("--block", type=block, default="latest", help=AX_BLOCK_HELP)
 
 
 def discovery(commands):
@@ -652,10 +661,10 @@ def portfolio(commands):
     # A vendor overview at read time: no --block, and no transport to choose.
     command = commands.add_parser(
         "portfolio",
-        help="an account's tokens and protocol positions on every chain, as a vendor reports them",
+        help="an account's tokens and protocol positions across chains, as a vendor reports them",
         description=(
             "Rabby's backend reports the account's wallet tokens and its positions in the"
-            " protocols it indexes, on every chain, with its own prices, as of the moment it"
+            " protocols it indexes, across chains, with its own prices, as of the moment it"
             " answers. It needs no key and no endpoint. Every figure is the vendor's and is"
             " verified by nothing here: read a market on chain before acting on it. The"
             " vendor sees each address asked about."
@@ -666,7 +675,7 @@ def portfolio(commands):
         "--account",
         required=True,
         action="append",
-        help="EVM address of the account; repeat to read up to five",
+        help="EVM address of the account; repeat to read up to two",
     )
     command.add_argument(
         "--include-unlisted",
@@ -877,6 +886,10 @@ def parse_validated(parser, argv=None):
         from almanak.ax_actions import validate_arguments
 
         validate_arguments(parser, args)
+    if product == "ax-bridge-status":
+        from almanak.ax_bridge import validate as validate_bridge
+
+        validate_bridge(parser, args)
     from almanak.ax_actions import LENDING_ACTIONS
 
     lending = (*LENDING_REQUESTS, *LENDING_ACTIONS)
@@ -959,7 +972,7 @@ def markets(products):
     parser.set_defaults(product="markets")
     parser.add_argument("--config", type=Path, default=Path("config.yaml"))
     parser.add_argument("--out", type=Path, default=Path(".almanak/markets.json"))
-    parser.add_argument("--block", type=block, default="latest", help=BLOCK_HELP)
+    parser.add_argument("--block", type=block, default="latest", help=MARKETS_BLOCK_HELP)
     observation_transport(parser)
 
 
