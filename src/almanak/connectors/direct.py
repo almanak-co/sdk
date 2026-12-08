@@ -15,6 +15,26 @@ from functools import cache
 # The name every direct deployment gives its one requested position.
 ALLOCATION = "position"
 
+
+class NftNotHeld(ValueError):
+    """A position manager holds no NFT of the named token ID at the pinned block.
+
+    Raised by reads and direct actions alike, so its text names the block and never a
+    selector: only the caller knows whether the block was chosen by `finalized`.
+    """
+
+
+class AlreadyComplete(ValueError):
+    """The admitting observation already shows the state the request exists to reach.
+
+    A connector raises it in place of an intent, with the sentence the result carries as
+    its `note`. The command then plans and signs nothing and reports the request as
+    completed, in a preview as in an execution. It is for a cleanup whose whole purpose
+    is that state, such as a revocation with no allowance left. A request for an effect
+    that cannot happen, such as a repayment with no debt, stays a refusal.
+    """
+
+
 # The intent kinds each `ax` command can admit. A chain serves a command when its
 # support declares one of them as a direct action; the gateway admits only a declared
 # kind. A command with two kinds admits the first without an amount, the whole balance
@@ -32,6 +52,8 @@ COMMAND_INTENTS: dict[str, tuple[str, ...]] = {
     "collect-liquidity-fees": ("collect_liquidity_fees",),
     "close-liquidity": ("close_liquidity",),
     "revoke-exchange": ("revoke_exchange",),
+    "bridge": ("bridge",),
+    "revoke-bridge": ("revoke_bridge",),
 }
 
 
@@ -74,6 +96,8 @@ class ActionRequest:
     # There `liquidity` is the LP shares a decrease burns, in base units of the LP token.
     amounts: tuple[tuple[str, int], ...] | None = None
     receive: str | None = None
+    # A bridge only: the address on the destination chain that receives.
+    recipient: str | None = None
 
     @property
     def kind(self) -> str:
@@ -115,6 +139,18 @@ class DirectActions:
     # from the observations the request is admitted with and reported as the result's
     # `note`, in a preview as in an execution.
     note: Callable | None = None
+    # `details(backend, state)`: result fields the admitted request rests on and its
+    # first step does not state, such as a venue quote the gateway admitted it with.
+    # It is called once the first step is planned, before anything is signed, and a
+    # refusal it raises ends the command there.
+    details: Callable | None = None
+    # `steps(state)`: the kinds of the steps the admitted request sends, in order, the
+    # planned first step included, or None. It restates the connector's own planner
+    # over the observation the first step was planned on (`state.plan.before`), so it
+    # is declared only where that observation decides every later step. It returns
+    # None for a request whose later steps depend on what an earlier one leaves, such
+    # as the revocation after a full repayment. It is read before anything is signed.
+    steps: Callable | None = None
 
 
 # Installed connectors `ax` runs no direct action for, and why.
@@ -124,8 +160,6 @@ NOT_DIRECT: dict[str, str] = {
     "ends with its last receipt",
     "hyperliquid": "HyperCore custody is Safe/Roles only, and a direct action runs "
     "for a plain account",
-    "across": "a bridge arrives after its deposit is mined, on another chain; a direct "
-    "command is one process that ends with its last receipt",
 }
 
 

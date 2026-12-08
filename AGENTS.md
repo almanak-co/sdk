@@ -197,7 +197,8 @@ independently.
   signed work: a recorded attempt past its connector-declared, calldata-enforced
   deadline, with no canonical receipt, no provider copy and an unused submitter
   nonce, is released and planned afresh at that nonce after the gateway
-  re-proves all four facts. An attempt the gateway durably retains as never sent
+  re-proves all four facts. The deadline and the unused nonce are read at one
+  pinned block. An attempt the gateway durably retains as never sent
   is released on a current-state refusal. A maybe-sent attempt with no calldata
   deadline that current validation refuses stops with
   `signed_attempt_unsendable`.
@@ -316,6 +317,13 @@ independently.
   refusal or a throttle is reported as such and nothing is substituted. The
   backend is the vendor's own, undocumented, and sees every address asked
   about.
+- Accepted: no string of the vendor's leaves `ax portfolio` unbounded. A
+  symbol, a name and a label are short runs of letters, digits and a few marks,
+  an identifier is ASCII, and none holds a URL. A value that is not is
+  absent, never shortened or rewritten. The agent skill reads the overview only
+  when the user asks, never while it loads or as a step of an action, and
+  treats its text as data. Never describe the bounds as making the text
+  trustworthy.
 
 ## Backtesting
 
@@ -361,7 +369,11 @@ independently.
   Provider availability is a separate fact.
 - A candidate deployment does not establish support. A supported pair needs a
   prepared offline backtest and an actual reference lifecycle proof for every
-  advertised core intent.
+  advertised core intent. Two accepted exceptions, for Across only and stated
+  under "Bridges": its chains other than Arbitrum are declared on read-only
+  mainnet facts and offline tests, and the Safe/Roles account profile of every
+  Across cell, Arbitrum included, is declared without a lifecycle proof. No
+  other connector may declare a cell or a profile this way.
 - Several cells declare production support ahead of their complete evidence
   package. Do not describe the open gates as complete: the full QA matrix with
   its reverse-fault case, the recovery-foundation nodes, the global offline and
@@ -384,12 +396,72 @@ independently.
   it leaves. Across is the first connector. It plans, signs and reconciles the
   deposit on the source chain and opens the transfer, and reconciles its arrival
   on the destination chain and its refund on the source chain.
-- Current contract: Across declares fork mode and economic backtests on
-  Arbitrum only, for EOA accounts, as the source of a route to Base. Base
-  declares no run mode: no reference lifecycle sends from it and no fork refund
-  is defined there, so it is a destination only. No chain declares production.
-  The declaration follows the chain a bridge leaves; the destination chain
-  needs only its pinned SpokePool and a bound account.
+- Current contract: Across declares fork mode, production and economic
+  backtests on every chain with a pinned SpokePool:
+  Arbitrum, Base, Ethereum, OP Mainnet, BNB Smart Chain, Polygon, Robinhood
+  Chain and Avalanche. Its account profiles there are EOA and Safe/Roles. They
+  concern fork and production runs only: a backtest account is a simulation
+  profile and signs nothing. Each is the source of routes to the others. The
+  declarations are derived from the pin table, never listed per chain. The
+  declaration follows the chain a bridge leaves; the destination chain needs
+  only its pinned SpokePool and a bound account. Every production declaration
+  is ahead of its cell's evidence package; the open gates are listed at the
+  end of this section.
+- Accepted, for Across only: a chain is declared without a reference
+  lifecycle, refund proof, production rehearsal or prepared backtest of its
+  own. Arbitrum is the one source chain with those proofs. Every other pinned
+  chain is declared on read-only mainnet facts and offline tests: its
+  SpokePool's proxy, implementation and code hash read on chain, that code
+  holding every selector, event and view the connector uses, `chainId()`
+  equal to the chain, the pool's wrapped native token equal to the network
+  definition's, and the installation block of the pinned implementation.
+  `scripts/across_pins.py` produces these facts and sends nothing. Accepted
+  risk: such a cell's path has never been run in a retained or reviewed run,
+  on a fork or on mainnet, so a first bridge from it is treated as that path's
+  first run. One run is known by report only: the maintainer states that an
+  operator's agent ran a keyless direct bridge from Ethereum to Base on
+  mainnet, approval, deposit and arrival. It is not retained evidence and
+  proves no cell. `almanak support` states on each such row that no reference
+  lifecycle, refund proof or production rehearsal has run from the chain. The QA catalog and the hosted Fork
+  Qualification selection leave these cells out by name, from the connector's
+  own list, with the reason in the code; they never pass on an empty
+  selection. This excepts no other connector, and no other rule than the
+  Safe/Roles profile exception below.
+- Accepted, for Across only: the Safe/Roles account profile is declared on
+  every Across cell, Arbitrum included, without a reference lifecycle, a
+  production rehearsal or a Fork Qualification run. Basis: the maintainer
+  chose on 25 November 2026 to skip fork proofs for the bridge work,
+  Safe/Roles included. The profile is declared on the grants being held
+  offline to the calldata the connector's own planner builds, under a test
+  model of the Roles operators they use. Accepted risk: the grants were never
+  installed in a Roles module, and no Safe has bridged on a fork or on
+  mainnet, so a first Safe bridge is that path's first run. The connector's
+  own list (`profiles_without_proof` in `connectors/across/support.py`) names
+  the profile, with the reason in the code. The QA catalog leaves its
+  obligations and fork cases out by that list, the hosted Fork Qualification
+  summary names it as exercised by no selected case, and `almanak support`
+  states it on each row. The EOA profile of the Arbitrum cell still owes every
+  proof. This excepts no other connector, no other profile and no other rule.
+- Current contract: HyperEVM is the one network the SDK defines that Across
+  serves and that has no pin. Its SpokePool passes the same checks. A deposit
+  is prepared at the head, and so is the status read that closes an arrival
+  page. The chain's one provider runs a read pinned near its head at a later
+  block, which the reader refuses as `provider_context`: measured read-only on
+  25 November 2026, the SpokePool read was refused at the head six times of
+  six and 64 blocks behind it, and served 140 blocks behind it and deeper,
+  where the venue's quote is stamped after the pinned block and admission
+  refuses it. So no deposit can be prepared there and no arrival recorded. A
+  pin would also make HyperEVM a destination of production routes from every
+  other chain, whose arrival could then not be recorded. A fork run and a
+  backtest do not read the provider's head and could be declared once a route
+  to a chain without production support is refused; that refusal is not
+  built.
+- Current contract: routes are author configuration and no chain carries a
+  token list. USDC and USDT have 18 decimals on BNB Smart Chain and 6 on the
+  other chains, so a route between them is refused at resolution, and the
+  gateway refuses such a quote before signing. The venue serves those routes
+  only on request with `allowUnmatchedDecimals`, which the connector never
+  sends.
 - Current contract: the reference is
   `strategies/across_usdc_arbitrum_base_bridge`. Its supervised fork proofs
   cover the arrival with a pause and resume, the refund after the destination
@@ -401,7 +473,7 @@ independently.
   around the real commit and the connector's reader over a fake chain record
   the arrival once, with the same page. It is unproven at the supervised level,
   where the commands expose no fault point and no process is killed there.
-- Proposed, not accepted: the fork quote. A gateway declares, by venue name,
+- Accepted: the fork quote. A gateway declares, by venue name,
   the transports its environment lets a connector ask a venue through. The
   production gateway declares what the connector states for production, which
   for Across is the venue's API, and takes no other. A fork gateway declares
@@ -420,7 +492,18 @@ independently.
   evidence of what the venue would quote.
 - Current contract: a generated fork operator file provisions plain EOA
   accounts, with no fixture operator, for the accounts of a connector that
-  supports only EOAs on its chain, the receiving account of a bridge included.
+  supports only EOAs on its chain, and for the accounts of a bridge, the
+  receiving one included. Across declares Safe/Roles accounts, but its fork
+  binding asks for plain fixture accounts, because no fork run has installed a
+  bridge's grants.
+- Current contract: a standalone bridge has no fork run with a Safe. Every
+  fork run of one, supervised or in-process, reads the connector's fork
+  fixture, which funds EOA accounts only and refuses a Safe fund with that
+  cause, a hand-written operator file included. So the Safe/Roles profile of a
+  standalone bridge is declared for fork mode and cannot run there. A composed
+  deployment's fixture takes Safe funds, so a composed Safe bridge is reachable
+  on a fork only through a hand-written operator file that names Safe funds
+  and their fixture operators. No such run was ever made.
   A fork fixture chain is one a position acts on or the chain of an account a
   position names as its `destination_account`; another bound account adds
   none. The fork key file names the receiving account too, which signs nothing.
@@ -491,6 +574,58 @@ independently.
   asset out of the Safe by depositing at a near-zero output and filling the
   deposit itself. Only the gateway enforces the fee ceiling. Never describe the
   ceiling as on-chain enforcement.
+- Current contract: an Across allocation's source account is an EOA or a Safe
+  with Roles, and so is its destination account, in any combination. `ax
+  bridge` stays a plain-wallet command.
+- Current contract: the grants of a Safe that sends, derived by the connector
+  from the route capability, are two. The approval grant names the sent asset
+  as contract and pins the route's SpokePool as the only spender, for any
+  amount, zero included, so it serves the revocation and no other cleanup
+  grant exists. The deposit grant names the route's SpokePool proxy and the
+  function `deposit` in its `bytes32` form, with no native value and no
+  delegate call, and pins, by position: the Safe as depositor, the destination
+  fund as recipient, the sent token, the received token, the destination chain
+  number and an empty message. Left free: the input and the output amount,
+  each any nonzero value, because no grant bounds an amount and Roles cannot
+  relate the two; the exclusive relayer and the exclusivity parameter, any
+  value, because the venue chooses them per quote and states none in some; the
+  quote timestamp and the fill deadline, any nonzero value, because they are
+  per quote and the SpokePool holds them to its own buffers. Several routes of
+  one Safe are alternatives of whole argument tuples, never mixed. A Safe that
+  only receives takes no grant.
+- Current contract: the permission identities of a bridge are the sent
+  assets' code only. The SpokePool is left out: verification refuses every
+  dispatch of an account whose retained identity changed, the revocation
+  included, and a SpokePool that leaves its pin must refuse new deposits only.
+  The connector's own pin check holds the pool wherever a deposit or its
+  approval is planned, signed or sent. Consequence, shared with every
+  connector: a sent asset whose code changes stops the Safe's dispatches,
+  the revocation among them, until permissions are generated again.
+- Current contract: an Across deployment may bind a Safe and an EOA together.
+  Permission generation makes one partition per Safe, and a manifest holds
+  exactly the Safe accounts. An EOA account has no partition and is held to
+  the plain-account check at dispatch. Generation refuses a deployment that
+  binds no Safe. A Safe that only receives has a partition without grants: an
+  operator not yet in its role leaves the owner's `assignRoles` batch pending,
+  a wired one reports as installed, other wiring refuses, and its Safe and
+  Roles wiring is verified like any other. These paths are covered at
+  component level only.
+- Proposed, not accepted: the mixed binding above is built in the shared
+  permission code, so it holds for every connector and not for Across alone.
+  The maintainer has not decided that. Consequence: a deployment of other
+  connectors, composed or not, with one Safe and one EOA account now generates
+  a partition for the Safe only, where generation refused it before, and can
+  reach production. No fork run covers that shape. One component test covers
+  it, for a Comet Safe beside an EOA.
+- Current contract: a wrapped native output is admitted when the destination
+  account is a Safe, which is a contract and is paid the wrapped token, and
+  refused when it is an EOA. The Safe is verified on its own chain with its
+  permissions before a deployment is created. No fill of a wrapped native
+  output to a contract was ever read by this repository's arrival reader.
+- Current contract: the Safe/Roles profile is declared on every pinned chain;
+  each has the canonical Safe and Roles facts other connectors declare
+  Safe/Roles on. It is declared under the accepted exception stated near the
+  top of this section.
 - A transfer and its two accounts stay within one environment.
 - Proposed, not accepted: teardown waits for open transfers on both chains and
   does not bridge back.
@@ -501,8 +636,10 @@ independently.
   venue's fee exists to tell, so this too is reported as an assumption.
 - Built under the proposed rule above, which this does not accept: the model
   `across-full-fee-ceiling-fixed-latency-v1` is declared for `bridge` on
-  Arbitrum from 15 August 2026, the first whole day after the pinned SpokePool
-  implementation was installed there. It reads no history and asks no venue.
+  every pinned chain from 15 August 2026, the first whole day after the last
+  pinned SpokePool implementation was installed, on any of them. A pinned
+  chain whose installation was not read would leave every chain without a
+  start. It reads no history and asks no venue.
   Its dataset is the frozen statement of the routes, the window and the
   latency, prepared with no provider call. The backtest file states
   `data.arrival_latency_seconds` and `execution.models.bridge_model`; neither
@@ -548,10 +685,73 @@ independently.
   observations, where a fork or live run evaluates each chain on its own turn.
   A strategy that picks its step from which allocation it sees must fall
   through to the destination's step when the source's asks for nothing.
-- Proposed, not accepted: the first scope is same-token ERC-20 routes. The
-  connector refuses the wrapped native asset as the sent asset, and as the
-  received asset when the recipient is an EOA, which Across pays in the native
-  asset.
+- Proposed, not accepted: the first scope of a strategy is same-token ERC-20
+  routes. The connector refuses the wrapped native asset as the sent asset,
+  and as the received asset when the recipient is an EOA, which Across pays in
+  the native asset. A strategy names no native asset on either side. The one
+  native route is the direct command's, stated below.
+- Proposed, not accepted: the native route, for the direct command only. Its
+  identity is the native asset's CAIP-19 reference on both chains. The connector
+  alone converts it to the wrapped native token, which each SpokePool must name
+  as its own `wrappedNativeToken()` at the pinned block and which must equal the
+  network definition's; the route retains both. It is admitted between chains
+  whose native coin is ETH: Ethereum, Arbitrum, Base, OP Mainnet and Robinhood
+  Chain. BNB Smart Chain, Polygon and Avalanche, and the native asset on one
+  side only, are refused. An allocation carries the route only with the
+  operator's `adopt` statement and an EOA source, so an author file, a Safe, a
+  composed deployment and a backtest refuse it. The wrapped native token stated
+  as an ERC-20 sent asset stays refused for everyone.
+- Proposed, not accepted: a native deposit is one step with no approval. The
+  operation carries its value, which must equal its amount, and the gateway
+  reads the recorded operation through the same model, so a deposit of the
+  wrapped token with another value or none is refused before signing. Without
+  value the SpokePool would pull the wrapped token by allowance instead. The
+  wallet's native balance must cover the amount plus the transaction fee
+  ceiling, and accounting expects it to fall by the gas paid plus the amount.
+  These are gateway checks, not on-chain enforcement.
+- Proposed, not accepted: the refund asymmetry. A refund of a native deposit is
+  paid in the wrapped native token on the source chain, under an executed
+  refund leaf, never in the native asset. The preview and the status say so,
+  and `equals_sent` keeps its meaning.
+- Proposed, not accepted: the recipient code rule. A native bridge is refused
+  before anything is planned when its recipient holds code on the destination
+  chain, unless that code is an EIP-7702 delegation, which the SpokePool treats
+  as a plain account. Nothing overrides the refusal. The SpokePool decides the
+  payout when the fill lands, so an address that holds contract code other
+  than an EIP-7702 delegation at that time is paid the wrapped token, an
+  address that gained only a delegation is still paid the native asset, and a
+  recipient that rejects native value leaves the
+  transfer unfilled. The check is the command's own, made once, and never
+  on-chain enforcement.
+- Proposed, not accepted: the arrival evidence rule of `ax bridge-status`. A
+  receipt holds no log of a native value transfer, so a fill of a wrapped
+  native output is read from the pool's outflow of exactly the fill event's
+  amount of its wrapped token between the fill event and the pool's next fill.
+  An unwrap of that amount reports the native asset as paid: a `Withdrawal` by
+  the pool, which the WETH9 source emits and which was captured on Base and OP
+  Mainnet, or a transfer from the pool to the zero address, captured on
+  Arbitrum and Robinhood Chain. A transfer of that amount from the pool to the
+  recipient reports the wrapped token, never the native asset. Outflows of the
+  wrapped token to other parties or of other amounts in that window, such as a
+  refund payment after the fill, are ignored. No outflow of the amount in
+  either form, or both an unwrap and a transfer to the recipient of that
+  amount, stops with an integrity cause. The result names the evidence. An
+  unwrap is evidence that the pool paid native value, not a measurement of the
+  recipient's balance. The rule reads every fill of a pool's wrapped native
+  token in `ax bridge-status`, a token route's included. No fill on Ethereum
+  was captured.
+- Current contract: the native route's path has never been run by anyone with
+  this SDK, on a fork or on mainnet. Its readers are held to known answers
+  captured read-only on 25 November 2026 and kept in
+  `tests/fixtures/across-native-captures.json`: a native deposit another party
+  sent from Ethereum whose calldata and value the planner reproduces up to the
+  sender's trailing tag, its Base fill, fills on Arbitrum, Robinhood Chain and
+  OP Mainnet, a fill to a delegating account and a fill to a contract on Base,
+  and a refund on Base paid in the wrapped token. The fill to a contract
+  carried a message, so it is no relay this connector deposits; no fill of a
+  relay without a message to a contract was found. `almanak support` states
+  the route as unrun on each chain it leaves. A first native bridge is that
+  path's first run.
 - Proposed, not accepted: the quote comes from Across's keyless
   `suggested-fees` endpoint, which the vendor labels legacy. An optional
   operator key is read from `ALMANAK_ACROSS_API_KEY` in the gateway's
@@ -579,7 +779,7 @@ independently.
   An arrival below the offer is a measurement.
 - Current contract: `fillStatuses` is a cross-check only. A fill needs a
   filled status, and a filled status with no fill in the scanned pages halts.
-- Proposed, not accepted: the page rule. An arrival scan starts at the last
+- Accepted: the page rule. An arrival scan starts at the last
   destination block not after the quote's timestamp, and a refund scan at the
   last source block not after the earliest fill deadline among the transfers
   proven unfilled. Nothing is read before the head has passed that time. Later
@@ -588,7 +788,7 @@ independently.
   outcome or an unattributed payment, or ends an arrival scan past the fill
   deadline; a shorter empty page is read again. The gateway re-derives every
   page before it is recorded.
-- Proposed, not accepted: the unfilled proof. A refund alone does not show
+- Accepted: the unfilled proof. A refund alone does not show
   that a transfer was not delivered. The destination chain proves a transfer
   unfilled when its arrival scan has committed contiguous pages past the fill
   deadline with no fill, and records that on the transfer; only the
@@ -596,21 +796,31 @@ independently.
   value in flight until its refund is measured. A transfer goes from open to
   unfilled or to arrived on the destination chain and from unfilled to
   refunded on the source chain, and never otherwise.
-- Proposed, not accepted: a refund is read only for transfers proven unfilled
-  and never inferred from time. With the destination chain unavailable refunds
+- Accepted, as part of the unfilled proof and the attribution rule: a refund
+  is read only for transfers proven unfilled and never inferred from time. With the destination chain unavailable refunds
   wait, and the source chain keeps working. The refund scan also waits while
   its page would pass the fill deadline of a transfer of the same allocation
   that is in flight and not yet proven unfilled.
-- Proposed, not accepted: the refund attribution and tie rule. A payment of
-  the sent asset from the SpokePool to the fund counts only in a transaction
-  whose `ExecutedRelayerRefundRoot` leaves name the fund for that asset with
-  the same amounts. Its total is attributed to a set of the allocation's
-  transfers proven unfilled, past their fill deadline at that block, whose
-  sent amounts sum to it exactly. Sets of equal sum are interchangeable, so
-  the one with the oldest fill deadlines is taken, then the lowest references.
-  Consequence: a foreign payment of an equal amount can resolve a transfer,
-  and that transfer's own later refund is then the unattributed one. The
-  totals stay right.
+- Accepted: the refund attribution and tie rule. A payment of the sent asset
+  from the SpokePool to the fund counts only in a transaction whose
+  `ExecutedRelayerRefundRoot` leaves name the fund for that asset with the
+  same amounts, entry by entry. Its total is attributed to a set of the
+  allocation's transfers proven unfilled, past their fill deadline at that
+  block, whose sent amounts sum to it exactly. Sets of equal sum are
+  interchangeable, so the one with the oldest fill deadlines is taken, then
+  the lowest references. Consequence: a foreign payment of an equal amount can
+  resolve a transfer, and that transfer's own later refund is then the
+  unattributed one. Within one block the amount credited equals the amount of
+  the attributed payments. Across blocks it need not equal what the fund's own
+  refunds paid: a payment attributed to an older set of equal sum can leave a
+  later own refund with no set, and that refund is then an unattributed
+  payment, in the wallet and in no inventory, while a transfer it was meant
+  for stays open and its deployment unclosed.
+- Unresolved, a candidate accepted risk the maintainer has not decided: dust
+  in the same leaf. A stranger's expired deposit that names the fund as
+  depositor can be summed into the same refund leaf entry as the fund's own
+  refund. The payment then matches no set, the own refund is unattributed and
+  the transfer stays open.
 - Proposed, not accepted: unsolicited inflow. Anyone can deposit naming the
   fund as depositor and let it expire. A refund-leaf payment that matches no
   set is retained in its committed page with its transaction and amount,
@@ -618,10 +828,37 @@ independently.
   and the scan continues. It is no outcome and raises no accounting issue of
   one, because such an issue stops new exposure on the chain and a stranger's
   dust would then freeze a strategy.
-- Proposed, not accepted: attribution considers the 12 oldest transfers proven
-  unfilled of an allocation.
-- Proposed, not accepted: two refund payments to one fund in one block stop
-  the source chain with an ordering cause.
+- Proposed, not accepted: attribution of one payment considers the 12 oldest
+  transfers proven unfilled of an allocation that no other payment of the
+  block took.
+- Accepted: a refund page ends at the first block that holds a refund-leaf
+  payment to the fund, and the payments it names are in that block. The
+  gateway refuses a page that runs past it, so no scan continues beyond a
+  refund it never read.
+- Accepted: several refund payments to one fund in one block are settled in
+  that block's page and stop nothing. The payments that fit some set on their
+  own are assigned together: when some assignment gives each of them its own
+  disjoint set of the transfers waiting, the first such in the tie rule's
+  order, payment by payment in log order, is taken, and the other payments
+  then take in log order what is left. Without such an assignment, or past
+  the search's fixed budget of 10,000 sets tried, each payment in log order
+  takes the oldest set the earlier ones left. No payment takes a transfer another paid. The page's one refund outcome names the
+  first attributed transaction, retains the receipts of the others, resolves
+  every transfer they pay and returns their sum. A payment of the block that
+  matches no set is an unattributed refund payment.
+- Accepted: a refund transaction whose leaves name the fund for other amounts
+  than the SpokePool paid it there is reported and attributed to nothing. It
+  is retained in its committed page with its transaction, the paid amount and
+  the leaf amount, listed in reports and dashboards as an unattributed refund
+  payment with both amounts, and the scan continues. It is no outcome and
+  raises no accounting issue. Nothing is credited: the paid tokens are in the
+  fund's wallet and in no inventory. Consequence, shared with every
+  unattributed payment: a transfer whose refund arrived this way stays proven
+  unfilled and open, so its deployment does not close. The report lists such
+  transfers under `awaiting_refund` and says that no unattributed payment is
+  ever applied. No command resolves the transfer; the operator runs teardown,
+  which unwinds everything else, and the fund's owner moves the paid tokens.
+  Resolving a transfer by an operator's statement is not built.
 - Current contract: an allocation is the only Across allocation of its source
   fund and sent asset. A second one is refused at configuration.
 - Current contract: a refund the SpokePool deferred because its transfer
@@ -699,11 +936,12 @@ independently.
 - Current contract: the composed reference is
   `strategies/arbitrum_base_bridge_and_lend`: Across from Arbitrum to Base,
   then a Compound V3 supply of exactly the measured arrival, EOA accounts,
-  fork runs and an economic backtest. Its supervised fork proofs cover the lifecycle with a pause
-  and resume, each stage with owned inventory asserted, and the refund with
+  fork runs and an economic backtest. Its supervised fork proofs cover the
+  lifecycle with a pause and resume, each stage with owned inventory asserted, and the refund with
   nothing supplied. Its economic backtest models the bridge under the proposed
-  model rule and reads Comet history for the supply. It stays out of the production rehearsal because
-  Across declares no production support.
+  model rule and reads Comet history for the supply. It is part of the
+  production rehearsal: Across declares production on Arbitrum and Compound V3
+  on Base.
 - Current contract: a runtime process killed around the arrival commit is
   proven on the composed reference with real processes and fork nodes
   (`tests/fork/test_composed_bridge_fault.py`): killed at the runtime's
@@ -720,7 +958,7 @@ independently.
 - Proposed, not accepted: the composed fork keeper used by `almanak test` runs
   settles a composed deployment's transfers in flight beside GMX requests. It
   is covered at component level only; no fork run exercises it.
-- Proposed, not accepted: the venue answer rule. A venue's answer is not
+- Accepted: the venue answer rule. A venue's answer is not
   block-addressable: asked twice, the venue names another relayer, amount or
   time. The gateway verifies a reserved plan by preparing it again, so it keeps
   its own answer in memory, by venue, decision, pinned block, target and
@@ -733,7 +971,9 @@ independently.
   nothing. A refused answer is retained for its block like any other; a
   transport failure is never retained. Without this rule no deposit quoted by
   the venue's API can be recorded. The answer is not authority and is never
-  durable state.
+  durable state. This is the one fact the gateway keeps in memory between two
+  calls of one decision; an operator who restarts the gateway in that window
+  resumes the run.
 - Current contract: the readers are held to known answers from Arbitrum and
   Base mainnet, captured read-only on 24 November 2026 and kept in
   `tests/fixtures/across-mainnet-captures.json`: a venue answer parsed and
@@ -748,26 +988,128 @@ independently.
   the transfer it is attributed to is constructed, because no deposit of this
   repository was ever refunded. No slow fill was found in the Base blocks
   searched, so a slow fill is proven against constructed logs only.
+- Current contract: routes that leave Base and Ethereum are held to known
+  answers captured read-only on 25 November 2026 and kept in
+  `tests/fixtures/across-route-captures.json`: Base to Ethereum and Ethereum
+  to Arbitrum, each with a venue answer admitted at its own block against both
+  pinned pools, a plain `deposit` whose calldata the planner reproduces up to
+  the sender's trailing tag, its receipt, the relay hash computed from that
+  receipt read as unfilled and then filled by the destination SpokePool's
+  `fillStatuses`, and the fill measured from its receipt; and one execution
+  of refund roots on Ethereum and on Base, kept to the logs of the SpokePool
+  and of the asset. The venue states exclusivity as an offset in some
+  answers and as an absolute time in others, whatever the source chain; both
+  forms occur and both are admitted. No
+  settlement page was replayed for these routes. OP Mainnet, BNB Smart Chain,
+  Polygon, Robinhood Chain and Avalanche have no known answer of a deposit, a
+  fill or a refund: only the facts of the accepted exception above.
 - Current contract: the production EOA rehearsal has an in-process fixture
   for a standalone bridge: one fork per chain of the route and one funded EOA
-  per named account. Both bridge references are listed in
-  `tests/strategy_fork/rehearsal.py::UNREHEARSED`, and `PRODUCTION_SOURCES` in
-  the connector's support declaration is empty. Declaring the source chain
-  selects them for the hosted Fork Qualification as its own subjects; they join
-  the default rehearsal selection only when a hosted run has rehearsed them and
-  they leave that list. No rehearsal of either is retained or hosted.
-- Proposed, not accepted: a rehearsed bridge asks the venue's live API, as the
-  production gateway does, with the fixture's public test addresses. The
-  forks' clocks are moved ten minutes ahead of the present first: the venue
-  stamps a quote some minutes behind the present, a fork mines only when the
-  run sends, and the gateway refuses a quote stamped after its pinned block.
-  The fill is the fixture relayer's, and a refund is not rehearsed. A hosted
-  rehearsal then depends on the venue's API answering.
-- Not built, and required before Across declares production: a recent-window
-  rule, without which `backtest recent` refuses a bridge with
-  `unsupported_connector`; a claim for a deferred refund; and the cell's
-  evidence package. Every rule above marked proposed is one the declaration
-  would rest on.
+  per named account. Both bridge references are in the default rehearsal
+  selection and are subjects of the hosted Fork Qualification for the cell
+  `across` on `eip155:42161`.
+- Accepted: a rehearsed bridge asks the venue's live API, as the production
+  gateway does, with the fixture's public test addresses. The forks' clocks
+  are moved ten minutes ahead of the present first: the venue stamps a quote
+  some minutes behind the present, a fork mines only when the run sends, and
+  the gateway refuses a quote stamped after its pinned block. The fill is the
+  fixture relayer's, and a refund is not rehearsed. A rehearsal, local or
+  hosted, therefore depends on the venue's API answering: an outage or a
+  refused request fails the run, and a failed run is not proof of support.
+- Open gates of every Across cell declared under the accepted exception,
+  stated once and holding for each of them: no reference sends from the chain;
+  no fork lifecycle, refund proof, production rehearsal, prepared backtest or
+  Fork Qualification run exists for it; no fork refund is defined for a
+  transfer it sends, so a fork run from it that is not filled stays open; a
+  fork refuses authored gas ceilings on Base and OP Mainnet; a signed step
+  whose nonce was consumed is never released on Polygon, which states no
+  finality margin; its
+  QA obligations are left out of the catalog rather than proven; the page span
+  and the provider's log ranges were not exercised on its block time; and
+  every gate of the Arbitrum cell below is open for it too, the Safe/Roles
+  gates among them.
+- Open gates of the production cell `across` on `eip155:42161`, none of which
+  may be described as complete: no hosted Fork Qualification run has rehearsed
+  either reference; no reverse-fault case exists for the cell, so a hosted
+  cell QA run reports that gap and does not pass; the recovery-foundation
+  nodes, the global offline and CRAP gates over retained evidence, and the
+  evidence review are open; the `revoke` action is proven on forks only,
+  after a constructed quote, because no rehearsal reaches a revoke; the
+  composed reference's refund credit, its fork keeper and the full-repay hold
+  are unrehearsed, the hold being proven at component level only; a refund
+  has been read from another party's
+  mainnet refund execution and from fork-constructed bundles, and a slow fill
+  from constructed logs only, never for a transfer of this repository; no gas
+  reference exists for an EOA bridge, so `almanak check` compares a bridge's
+  gas with nothing; an author file with gas policies on Arbitrum and on Base
+  has no fork run, because a fork refuses authored ceilings on Base and leaves
+  them unenforced only when every policy is on an OP chain, so the standalone
+  reference keeps its production gas policy in `config.production.yaml` and
+  its fork runs are gasless; and no retained run or other evidence of this
+  repository holds a mainnet transaction of this connector, from this cell or
+  any other.
+- Open gates of the Safe/Roles profile on every Across cell, Arbitrum
+  included, none of which may be described as complete: no Safe/Roles bridge
+  has run on a fork or on mainnet; the generated grants were never installed
+  anywhere, so their acceptance by the Roles integrity check, their evaluation
+  of a real deposit and the dynamic comparison of the empty message are
+  unproven outside the offline model; the generated authority is new, so every
+  production cell owes a hosted Fork Qualification that exercises it, and none
+  has run; the weekly selection's lifecycle nodes for the bridge references run
+  their EOA fork operator files and the rehearsal is an EOA rehearsal, so a
+  passing run is no Safe/Roles evidence; no fork fixture, reference, operator
+  example or rehearsal binds a Safe to a bridge, and the fork fixture of a
+  standalone bridge refuses one; the mixed Safe and EOA
+  manifest, the grantless partition of a receiving Safe, a refund paid to a
+  Safe, a wrapped native output paid to a Safe, the composed Safe bridge and
+  the Safe's revocation are each covered at component level or not at all; and
+  the QA obligations of the profile are left out of the catalog rather than
+  proven.
+- Not built: a recent-window rule, without which `backtest recent` refuses a
+  bridge with `unsupported_connector`; a claim for a deferred refund, which
+  stops the source chain as unresolved; and an operator's resolution of a
+  transfer whose refund was paid unattributed. The rules above still marked
+  proposed are ones the production declaration rests on.
+- Current contract: the Across checkpoint is schema version 2. A version 1
+  checkpoint, which retained one unattributed payment per refund page, is
+  audit-only and refused for execution. A composed checkpoint carries no
+  version of its components: one written before with an unattributed Across
+  payment fails validation. Such checkpoints exist on forks only.
+- Known limit: a full empty scan page is retained, and every retained page of
+  a chain is audited, two block reads and one log query each, whenever that
+  chain's history is audited. GMX liquidation pages share this. A scan that
+  waits commits a full page every 2,000 blocks, so a transfer that waits for a
+  refund that never comes grows the checkpoint, and the audit by as many log
+  queries, at a rate set by the chain's block time. From the block times read
+  on 25 November 2026:
+
+  | Chain | Block time | One page spans | Pages a day |
+  | --- | --- | --- | --- |
+  | Robinhood Chain | 0.105 s | 3.5 min | 411 |
+  | Base | 0.2 s | 6.7 min | 216 |
+  | Arbitrum | 0.285 s | 9.5 min | 152 |
+  | BNB Smart Chain | 0.451 s | 15 min | 96 |
+  | Avalanche | 0.995 s | 33 min | 43 |
+  | Polygon | 1.5 s | 50 min | 29 |
+  | OP Mainnet | 2 s | 67 min | 22 |
+  | Ethereum | 12 s | 6.7 h | 4 |
+
+  An arrival scan grows the same way on the destination chain until the fill
+  or the fill deadline. After a pause a scan catches up one page per tick,
+  before signed work is admitted on that chain. Nothing bounds the growth;
+  pages are not dropped.
+- Current contract: a page may end at the head, and the first page of a scan
+  is committed at once, so a chain whose head can be replaced, Ethereum and
+  Polygon among them, can replace a committed page's last block. A scan never
+  continues after a block that is no longer the chain's: the coordinator's
+  audit before each tick of the chain, the scan's own next page and the
+  gateway's commit each stop with `reorganization`, never with the status
+  cross-check's accounting cause. The halt is of that chain only. The page is
+  retained, nothing is recorded and the transfer stays open and owned; a fill
+  mined in the replacement block is on chain and in the fund's wallet, in no
+  inventory. No command drops a page that is no longer canonical, so the
+  transfer is not resolved by the SDK after such a halt. A head replaced
+  before its page was committed leaves nothing stale and is read again.
 
 ## Hyperliquid
 
@@ -804,7 +1146,23 @@ independently.
   credentials in its own process and serves only whitelisted reads over
   authenticated loopback. The execution gateway's token is never reused for
   reads. Without a transport flag, `ax` uses `ALMANAK_AX_GATEWAY_URL` and
-  `ALMANAK_AX_GATEWAY_AUTH_FILE`. `--block` defaults to `finalized`.
+  `ALMANAK_AX_GATEWAY_AUTH_FILE`. `--block` defaults to `latest`, the head;
+  `finalized` is stated explicitly, for `ax bridge-status` too.
+- Current contract: every `ax` read that pins a block states `read_at`: `block`,
+  the selector that chose the block, the resolved block's `number` and
+  `timestamp`, and `age_seconds`, the command's clock less that timestamp. It
+  is added by the calling process on every transport and reads no head.
+  `ax bridge-status` keeps its own `read_at`, the tag and a block of each
+  chain, with no age.
+- Current contract: a direct action's preview states `steps_note`, and `steps`
+  where the connector declares them: the kinds of the transactions the request
+  sends, in order. A connector declares `steps` in its `direct.py` only where
+  the observation the first step was planned on decides every step; the list
+  is reported only when its first entry is the step the gateway planned.
+  Across, Aave V4, Aave V3 and SparkLend declare it, and none for a full
+  repayment. Only the first step's gas is quoted. Never estimate the gas of a
+  later step, and never describe the list as a promise: each later step is
+  planned again once the earlier one is mined.
 - `ax resolve`, `ax dex-pools` and `ax lending-markets` name candidates for
   authoring under the discovery rules above.
 - Accepted: operator actions that do not come from a strategy are direct
@@ -840,6 +1198,13 @@ independently.
   `released_consumed_nonce` with the consuming transaction and its block, and
   the command exits 1 because the step did not happen. A command stopped after
   the drop reports it in its `steps_sent` event.
+- Proposed, not accepted: the native route of `ax bridge`. The direct command
+  sends native ETH and delivers native ETH through Across when `--asset` and
+  `--destination-asset` both name the native asset by its CAIP-19 reference, on
+  two of Ethereum, Arbitrum, Base, OP Mainnet and Robinhood Chain, from a plain
+  wallet to a plain recipient. The rules are stated under "Bridges". It is a
+  route of the direct command only: a strategy, a Safe, a composed deployment
+  and a backtest refuse it.
 - A connector package that serves direct actions declares them in its
   `direct.py`, and each chain's support lists them as `direct_actions`. Every
   other installed connector is named with its reason. Accepted: GMX V2 and
@@ -889,6 +1254,181 @@ independently.
 - Declare a direct action on a cell only after its fork rehearsal passed there.
   Morpho Blue on HyperEVM declares none: the provider runs head-pinned reads at
   a later block, which the reader refuses.
+- Accepted: the Across direct actions, `ax bridge` and `ax revoke-bridge`, are the
+  one exception to the rule above. They are declared on offline tests and
+  read-only mainnet checks, with no fork rehearsal of the direct command on any
+  cell. Unproven at process level: the signed approval and deposit of a direct
+  bridge, their receipt reconciliation, the record kept for an unresolved step
+  and `ax recover` on it. The exception covers no other connector.
+- Current contract: Across declares its direct actions on every chain it declares
+  production on as the source of a route, from the same list in code.
+- Accepted: a direct bridge asks Across's quote API from the command's own
+  gateway, under the quote rules of "Bridges", on every transport. The API
+  needs no key, and no RPC endpoint stands in for it.
+- Accepted on 25 November 2026, in the maintainer's words "I want it to work
+  without a key yes, both quote and execution": the direct bridge commands take
+  named public endpoints. The maintainer asked for the keyless quote and
+  execution of `ax bridge`. `ax bridge-status` and `ax revoke-bridge` are
+  included as the read and the cleanup an execution needs, a transfer's outcome
+  and a standing approval, and were not named. A bridge reads two chains, so
+  the caller names two endpoints: `--public-rpc` for the chain the
+  asset leaves and `--destination-public-rpc` for the chain it arrives on,
+  required with it for `ax bridge` and `ax bridge-status`. `ax revoke-bridge`
+  reads the source chain only and takes the first alone. Neither is a default
+  and neither is a fallback; a (name, chain) pair outside the reviewed list is
+  refused before any read with the names that serve the chain, and HyperEVM has
+  none. Each endpoint gives the full public proof before its chain is resolved:
+  chain number, pinned genesis block and a recent head. The destination reader
+  of a keyed bridge is still held to chain number and genesis.
+- Accepted consequence of the entry above: a direct bridge previewed, executed
+  or queried through public endpoints trusts two endpoints, one per chain. The
+  accepted public-endpoint risk extends to it: the bridge signs what the source
+  endpoint's reads resolve, that endpoint's operator sees each transaction
+  before it is mined, each operator sees the addresses read on its chain, and a
+  false report can lose up to the amount of the action. A false destination
+  report sends nothing by itself. At a bridge's start it can pass a received
+  asset or a recipient that the checks there would refuse, within the amount of
+  the action. At a status read it can misstate an arrival and moves no funds.
+  The fee ceiling, the SpokePool pins and the recipient check stay checks of the
+  command and its gateway over what the endpoints report. Never describe them
+  as on-chain enforcement.
+- Current contract: quote admission is the same on a public endpoint. A quote
+  stamped after the block the gateway pinned on the source chain is refused
+  with `quote_time` before the step is signed. The venue stamped its quotes 79
+  to 269 seconds behind the present in five answers read on 25 November 2026,
+  and a public head may be up to 120 seconds old, so a lagging endpoint can
+  cause that refusal. It costs the attempt and signs nothing. Never loosen the
+  check to admit a lagging endpoint.
+- Current contract: a direct bridge deployment has one chain, the one it sends
+  from, and binds only the wallet. The operator states the recipient as an
+  address on the destination chain with the required `--recipient`; no default
+  chooses it, and the wallet's own address is stated to keep the funds. The
+  statement lives in the allocation's `adopt` field, which only an operator
+  deployment may carry. The route is resolved on the source chain and completed
+  on the destination chain before the deployment exists, through a second
+  reader: from the same env file, held to that chain's number and pinned genesis
+  block, or the named destination endpoint, held to the public proof. Both
+  SpokePools are held to their pins. The deployment sends exactly the stated
+  amount, under the operator's required `--max-fee-bps`. A bridge, its
+  revocation and its recovery read no event logs.
+- Current contract: `ax revoke-bridge` reads the source chain only and holds
+  neither SpokePool to its pin, so a destination outage or a pin difference never
+  keeps an approval standing. Its route takes the sent token and the SpokePool
+  from the source read; the destination pool is the pin as written in code and
+  the received asset is as stated, both unread and unused. The spender it clears
+  is the proxy address the pins name today, whatever implementation it runs. It
+  takes no other spender, as `ax revoke-exchange` takes none: an allowance to a
+  proxy address the pins no longer name is not cleared by this command.
+- Known limit: a revocation, direct or a strategy's, observes the source
+  SpokePool as every Across step does, reading its quote buffer, fill deadline
+  buffer and deposit pause. It is held to no pin, but a proxy whose
+  implementation no longer serves those views refuses the observation, and the
+  approval then stands until the owner clears it with another tool.
+- Accepted: the recipient checks of a direct bridge. The preview
+  and the result state `recipient` and `recipient_is_sender` beside the quote.
+  The `note` says when the recipient is not the sending wallet, and when it was
+  stated in one case, which carries no checksum. A recipient that is a contract
+  on the source chain and holds no code on the destination chain is refused
+  with `recipient_not_deployed` before anything is planned, since a contract
+  account of one chain does not exist at the same address on another. A plain
+  account that delegates its code (EIP-7702) is not a contract here. The refusal
+  has no override. It is a check of the command at its start, never on-chain
+  enforcement, and shows nothing about who controls the address.
+- Current contract: a direct bridge ends with its deposit's receipt and does not
+  wait for the arrival. Its result names the transfer by its reference and
+  states no received amount. Nothing is kept of a finished command. A preview
+  states the gateway's admitted quote with its source, fee and ceiling; the
+  deposit signs a later quote under the same ceiling.
+- Current contract: a transfer has two handles. The reference exists once the
+  deposit is mined, because the SpokePool assigns the deposit identifier then.
+  The deposit's transaction hash exists from signing: every outcome names it,
+  and so do the `unresolved` step of a kept record and of the `steps_sent`
+  event. `ax bridge-status --deposit-tx` rebuilds the reference from the one
+  deposit that transaction made through the pinned SpokePool towards the
+  destination chain, in a block that is still canonical.
+- Current contract: `ax bridge-status` is a read. It finds the deposit on the
+  source SpokePool by its identifier and holds it to the reference's relay hash
+  and to the deposit event's own quote timestamp, which the hash does not cover,
+  then reports `arrived` with the amount measured in the fill transaction,
+  `in_flight`, or `unfilled`. For an unfilled transfer it lists the refund-leaf
+  payments the depositor received since and attributes none: a refund names the
+  fund and the token, never a deposit. It never reports an unmeasured amount as
+  zero.
+- Accepted: the blocks of `ax bridge-status`. The deposit is found
+  at the source chain's latest block, because the operator holds its receipt and
+  it decides no outcome. The outcome is read at the block `--block` names on each
+  chain, `latest` by default or `finalized`; the command takes no block number,
+  since one number names no block of two chains. A fill is therefore reported
+  as soon as it is mined, in a block that can still be replaced; with
+  `finalized` it is reported as `in_flight` until its block is final. The
+  result names the tag and the blocks read.
+- Current contract: `unfilled` is a destination block stamped after the fill
+  deadline in which `fillStatuses` does not hold the relay as filled. It rests on
+  the SpokePool refusing a late fill: `fillRelay` reverts with
+  `ExpiredFillDeadline` when the relay's fill deadline is before the block's
+  time. That was read from the pinned implementations on Arbitrum and Base by a
+  simulated call on 25 November 2026: a relay one second past its deadline
+  reverted with that error, and the same relay with its deadline at the block's
+  time, or later, passed that check and failed further on for another cause. A
+  block stamped with the deadline itself can still fill, so it reads as
+  `in_flight`. Unproven here, and accepted as such: that a slow fill,
+  `executeSlowRelayLeaf`, takes the same check. It needs a proof against a relayed root and was not simulated; it
+  rests on the published contract source, where both paths share one internal
+  fill function. A read at `latest` is as good as that block: a replaced block
+  can still bring a fill stamped before the deadline.
+- Current contract: `ax recover` releases an expired signed deposit of a direct
+  bridge under the expiry rule of "Execution and recovery". The approval before
+  it stands until `ax revoke-bridge` or a later bridge of the same amount.
+- Proposed, not accepted: `ax recover` resolves a kept bridge record through a
+  public endpoint of its source chain, on the footing of every other direct
+  action: the endpoint the bridge ran on while that pair is listed, or the one
+  the caller names with `--public-rpc`, which gives the public proof first. It
+  is built as a consequence of the keyless execution accepted above: a keyless
+  bridge that leaves a record must be resolvable without a key, or the wallet's
+  claim is stranded. The maintainer named the quote and the execution, not the
+  recovery, and has not decided it. Risk, which the decision would accept: a
+  false report from the source endpoint can release a deposit that was mined,
+  under the expiry rule or the consumed-nonce proof of "Execution and
+  recovery", and a bridge stated again would then send twice. No connector
+  refuses a public endpoint for its records any more. Nodes behind one
+  load-balanced endpoint can disagree, so the expiry release reads the nonce
+  again at the pinned block that shows the deadline passed, named by its hash
+  and required canonical: an unused nonce in
+  that block's own state shows the deposit was not mined up to it, and a node
+  that does not hold the block refuses the read. The receipt and the
+  provider's copy stay separate reads. This holds for every connector and
+  every endpoint, and is a gateway check, not on-chain enforcement. Recovery
+  through the record's own endpoint, with no flag, is held to the chain number
+  and genesis only, not to a recent head, as for every direct action.
+- Proposed, not accepted: `ax bridge-status` pages its log scans by what the
+  named public endpoint serves in one query. The span is stated in code beside
+  the reviewed list (`PUBLIC_LOG_SPAN`): 100 blocks through `drpc`, and a
+  settlement page of 2,000 through an endpoint with no entry. The command keeps
+  no page, so the span changes no fact a completed scan reports. It changes
+  what a read costs, and how far a refund scan reaches in one command: that
+  scan is capped at 200 pages, one request each, so it covers 400,000 blocks
+  with whole pages and 20,000 through `drpc`, then stops with `complete` false
+  and is continued with `--refund-from-block` at `scanned.to` plus one. A block
+  budget instead of the page cap would make one `drpc` command 4,000 requests.
+  Strategy scans never use it: they refuse a public endpoint. A read a public
+  endpoint refuses or leaves unanswered ends the command with the endpoint's
+  own refusal, its kind unchanged, and the endpoint and chain named; nothing is
+  reported from a partial read and nothing falls back.
+- Current contract: what the listed pairs served a status read was measured
+  read-only on 25 November 2026 against each chain's SpokePool, and is stated
+  with its refusals in the operating guide. `arbitrum`, `optimism` and
+  `publicnode` on Avalanche served 2,000-block log pages up to a day back;
+  `publicnode` on Ethereum served them two hours back and refused them a day
+  back; `drpc` refused 2,000 blocks and served 100 on its five chains; `base`
+  and `blastapi` refused every log query, down to one block. Every pair served
+  `fillStatuses` at its `finalized` block. So through public endpoints Base
+  needs `drpc` for a status read, and on BNB Smart Chain no arrival can be
+  measured and no refund listed. A measurement is a point-in-time result.
+- Known limit: no listed pair was added or removed for bridges, and
+  `scripts/qualify_public_rpc.py` does not sample a log query, so a pair's
+  listing says nothing about what it serves a status read.
+- Proposed, not accepted: the agent skill bridges only to its own wallet's
+  address and refuses any other recipient, although the command takes one.
 - Operator actions have no amount ceiling or cumulative budget; the required
   fee ceilings and the wallet balance bound them. An operator-managed action
   policy is proposed, not accepted.
@@ -937,7 +1477,8 @@ independently.
 - Maximum CRAP score is 30 for every repository-owned Python function. Rewrite
   a function above 30; never grandfather a violation or raise the threshold.
 - Statement coverage over every Python file under `src/` stays at or above 87%
-  (`[tool.crap.coverage-floor]`). Do not lower it to make a check pass.
+  (`[tool.crap.coverage-floor]`). Do not lower it to make a check pass. Only
+  the local `make crap` scores it.
 - `make hygiene` refuses private material in the published tree: credentials,
   internal infrastructure names, workstation paths, tracker references and
   denied wallet addresses.
@@ -950,12 +1491,20 @@ independently.
   `tests/fixtures/evidence.json`. Add copies only through
   `scripts/evidence_fixtures.py pin`, which refuses URLs, credentials and
   operator env values. Locally, missing evidence is a failure.
-- Hosted CI (`pr.yml`, `main.yml`, `release_tag.yml`) runs lint, types, the
-  offline suite with `--skip-missing-evidence`, CLI smoke checks and the docs
-  build. A skipped case is not a pass, and a green hosted run is not full QA.
-  Pull requests also run the CRAP gate over that reduced coverage, scoped to
-  functions with an executable line the pull request changed.
-- The offline shards run on the org's 8-core `ubuntu-latest-l` runner. Shard
+- Hosted CI (`pr.yml`, `release_candidate.yml`, `release_tag.yml`) runs lint,
+  types, CLI smoke checks and the docs build. Nothing runs these gates on a
+  push to `main`. A skipped case is not a pass, and a green hosted run is not
+  full QA.
+- A pull request runs only the test modules it added or modified
+  (`make test-changed`), with `--skip-missing-evidence`, in one job on a
+  standard runner. A changed conftest or support module selects nothing. The
+  same job gates CRAP for functions with an executable line the pull request
+  changed, on the coverage of those modules alone, so a changed function that
+  no changed test module exercises scores as uncovered. The coverage floor is
+  not scored there. A green pull request does not show that the rest of the
+  offline suite passes: run `make test` and `make crap` locally before merging.
+- The whole offline suite runs hosted on release candidate and release tags
+  only, in shards on the org's 8-core `ubuntu-latest-l` runner. Shard
   balancing reads the committed `.test_durations`; refresh it with
   `scripts/ci/merge_test_durations.py` when shards drift.
 - The macOS smoke job is advisory: macOS rejects lowering `RLIMIT_AS`, so the
@@ -963,9 +1512,14 @@ independently.
 - Hosted Fork Qualification runs weekly on `main` over every reference on a
   cell that declares production support, with the Safe/Roles lifecycle and the
   production EOA rehearsal. An empty selection or a declared cell no reference
-  exercises fails the run. It uses identified Anvil forks and public Foundry
-  test keys only. A failed run is not proof of support, and a passing run does
-  not complete a cell's evidence package.
+  exercises fails the run, except the Across cells declared without proof
+  under "Bridges", which the selection leaves out by name. No selected case
+  exercises the Safe/Roles profile of a bridge, which the run's summary states.
+  It uses identified Anvil forks and public Foundry
+  test keys only. Accepted exception: the rehearsal of an Across bridge asks
+  the venue's live quote API, keyless and with public test addresses, so a
+  venue outage fails that run. A failed run is not proof of support, and a
+  passing run does not complete a cell's evidence package.
 - The daily QA bench derives required coverage from connector declarations.
   Missing proofs, skipped required tests and unavailable providers never
   produce a green run. See `docs/qa.md`.

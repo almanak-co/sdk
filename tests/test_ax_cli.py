@@ -99,6 +99,7 @@ def test_ax_config_subcommands_require_connector(tmp_path):
 def test_parser_connector_choices_match_the_handler_table():
     from almanak.ax import CONNECTOR_REQUESTS
     from almanak.ax_lending_markets import LISTINGS
+    from almanak.connectors.direct import connectors_for
     from almanak.connectors.lending_lookup import LENDING_CONNECTORS
 
     parser = build_parser()
@@ -126,7 +127,9 @@ def test_parser_connector_choices_match_the_handler_table():
         for connector in LENDING_CONNECTORS
     }
     listed = {("ax-lending-markets", connector) for connector in LISTINGS}
-    assert choices == set(CONNECTOR_REQUESTS) | lending | listed
+    # The status of a bridge transfer is read for the connectors that bridge.
+    bridges = {("ax-bridge-status", connector) for connector in connectors_for("bridge")}
+    assert choices == set(CONNECTOR_REQUESTS) | lending | listed | bridges
 
 
 def test_lending_requests_accept_inline_selectors(tmp_path):
@@ -355,11 +358,30 @@ def test_every_ax_block_refuses_other_forms_naming_the_accepted_ones(tmp_path, v
         )
 
 
-def test_ax_help_names_the_block_forms(capsys):
-    for subcommand in [*CONNECTORS, "balance"]:
-        with pytest.raises(SystemExit):
-            parse(["ax", subcommand, "--help"])
-        assert "'finalized' or 'latest'" in " ".join(capsys.readouterr().out.split())
+def help_text(capsys, *command):
+    with pytest.raises(SystemExit):
+        parse([*command, "--help"])
+    return " ".join(capsys.readouterr().out.split())
+
+
+def test_ax_help_names_the_block_forms_and_the_latest_default(capsys):
+    for subcommand in [*CONNECTORS, "liquidity-position", "balance"]:
+        text = help_text(capsys, "ax", subcommand)
+        assert "'finalized' or 'latest'" in text
+        assert "default 'latest'" in text
+        # The help says what each tag costs: the head can be replaced, and the
+        # finalized block does not show what changed since.
+        assert "which can still be reorganized" in text
+        assert "'finalized' can trail the head by minutes on a rollup" in text
+        assert "default 'finalized'" not in text
+
+
+def test_markets_help_names_its_own_latest_default(capsys):
+    text = help_text(capsys, "markets")
+    assert "'finalized' or 'latest'" in text
+    assert "default 'latest'" in text
+    assert "default 'finalized'" not in text
+    assert parse(["markets", "--env-file", "operator.env"]).block == "latest"
 
 
 POOL = "0x69bfaf19c9f377bb306a89aed9f6b07e2c1a8d9a"
@@ -426,8 +448,8 @@ def test_ax_takes_the_read_gateway_from_the_session(monkeypatch, tmp_path):
         "http://127.0.0.1:8400",
         tmp_path / "session.token",
     )
-    # --block defaults to the finalized header.
-    assert args.block == "finalized"
+    # --block defaults to the head.
+    assert args.block == "latest"
     # Flags always win over the session.
     flagged = parse(["ax", "balance", "--asset", ASSET, "--account", ADDRESS, *GATEWAY])
     assert flagged.gateway_url == "http://127.0.0.1:8300"
@@ -502,7 +524,7 @@ def test_lending_markets_parse_with_bounded_counts():
     markets = ["ax", "lending-markets", "--connector", "morpho_blue", "--chain", "eip155:8453"]
     default = parse([*markets, "--asset", ASSET, *GATEWAY])
     assert (default.product, default.limit, default.offset) == ("ax-lending-markets", 10, 0)
-    assert (default.asset, default.collateral, default.block) == (ASSET, None, "finalized")
+    assert (default.asset, default.collateral, default.block) == (ASSET, None, "latest")
     assert default.include_unlisted is False
     assert parse([*markets, "--include-unlisted", *GATEWAY]).include_unlisted is True
     paged = parse([*markets, "--collateral", ASSET, "--limit", "20", "--offset", "500", *GATEWAY])

@@ -272,6 +272,25 @@ def test_a_refund_makes_source_cash_whole_and_credits_nothing_on_the_destination
         validate_inventory(project(state, FORK_BASE), supply(state, 1))
 
 
+def test_a_composed_checkpoint_with_an_earlier_across_page_is_refused_by_name(
+    monkeypatch,
+    config,  # noqa: F811
+):
+    import json
+
+    from almanak.connectors.composition import checkpoint_from_json
+
+    state, _ = deposited(monkeypatch, config)
+    state = settle(state, there())
+    current = state.model_dump_json()
+    assert checkpoint_from_json(current) == state
+    wire = json.loads(current)
+    for earlier in (None, {"tx_hash": "0x" + "e1" * 32}):
+        wire["external_scans"][-1]["unsolicited"] = earlier
+        with pytest.raises(ValueError, match="earlier unsolicited representation"):
+            checkpoint_from_json(json.dumps(wire))
+
+
 def test_each_component_sees_only_its_own_pages_outcomes_and_transfers(
     monkeypatch,
     config,  # noqa: F811
@@ -574,15 +593,29 @@ def test_inventory_is_conserved_over_every_sequence_of_settlements(config, fates
     refunded(config, source, source.head + 2, [5], tx="0x" + "d0" * 32)
     state = settle(state, source)
     conserved(state)
+    # So is a payment the SpokePool made in another amount than its leaf names, even
+    # where the leaf names exactly what a waiting transfer sent.
+    refunded(config, source, source.head + 2, [AMOUNT], payments=[AMOUNT - 1], tx="0x" + "d3" * 32)
+    state = settle(state, source)
+    conserved(state)
+    assert inventory(state)[SOURCE] == 0
+    strays = [p.amount.amount for page in state.external_scans for p in page.unsolicited]
+    # A refund is read only while a transfer is proven unfilled.
+    assert strays == ([5, AMOUNT - 1] if "refund" in fates else [])
     refunds = fates.count("refund")
     if refunds:
         # "wait" transfers were proven unfilled too; the leaf pays only the refunded ones.
-        refunded(config, source, source.head + 2, [refunds * AMOUNT])
+        # A second stranger's payment shares the refund's block, ahead of it in log order.
+        number = source.head + 2
+        refunded(config, source, number, [7], tx="0x" + "d4" * 32)
+        refunded(config, source, number, [refunds * AMOUNT])
         held(state, FORK_ARB, SOURCE, "owe", refunds * AMOUNT)
         state = settle(state, source)
         held(state, FORK_ARB, SOURCE, "owe", refunds * AMOUNT)
         conserved(state)
         assert inventory(state)[SOURCE] == refunds * AMOUNT
+        last = state.external_scans[-1]
+        assert [p.amount.amount for p in last.unsolicited] == [7] and last.outcome is not None
     assert inventory(state)[DESTINATION] == arrived * OFFERED
 
 
@@ -651,6 +684,33 @@ def test_an_unattributed_refund_payment_has_its_own_dashboard_table(config):  # 
     assert (listed["block"], listed["amount"]["amount"]) == (page.end.number, 5)
 
 
+def test_a_refund_paid_in_another_amount_than_its_leaf_is_listed_with_both(config):  # noqa: F811
+    """The composed report and dashboard show the paid and the leaf amount, credit no
+    inventory and keep the transfer among those awaiting a refund."""
+    from almanak.connectors.composed.dashboard import project as dashboard
+    from almanak.connectors.composed.reporting import report
+
+    unfilled = flight(config).model_copy(update={"unfilled": True})
+    state = checkpoint(composed(config), transfers=(unfilled,), inventory=balances(source=0))
+    chain = here(FILL_DEADLINE + 50)
+    state = settle(state, chain)
+    refunded(config, chain, chain.head + 2, [AMOUNT], tx="0x" + "d3" * 32, payments=[AMOUNT - 1])
+    state = settle(state, chain)
+    assert state.transfers[0].open and state.external_scans[-1].outcome is None
+    listed = report(state)
+    (payment,) = listed["unattributed_refund_payments"]
+    assert (payment["amount"]["amount"], payment["leaf_amount"]["amount"]) == (AMOUNT - 1, AMOUNT)
+    assert listed["awaiting_refund"] == [unfilled.reference]
+    assert "never applied" in listed["awaiting_refund_note"]
+    assert listed["inventory"][0]["amount"] == "0"
+    context, _ = dashboard(state)
+    (paid,) = context.datasets["unattributed_refund_payments"].rows
+    assert context.values[paid["amount"].ref].amount == str(AMOUNT - 1)
+    assert context.values[paid["leaf_amount"].ref].amount == str(AMOUNT)
+    cash = [context.values[r["amount"].ref].amount for r in context.datasets["fund_inventory"].rows]
+    assert cash == ["0", "0"]
+
+
 def test_a_composed_fork_names_the_constructed_quote_on_the_source_chain_only(config):  # noqa: F811
     from almanak.connectors.across.fork import QUOTE_VENUE, ForkTransport, route_transports
     from almanak.connectors.composed.fork import ComposedFork
@@ -680,68 +740,77 @@ def test_a_fork_workspace_provisions_an_account_that_only_receives():
     assert [f.account for f in destination.funds] == ["base"] and destination.allocations == ()
 
 
-def test_the_composed_bridge_reference_stays_out_of_the_production_rehearsal():
-    from tests.strategy_fork.rehearsal import declares_production, production_references
-
-    # Across declares no production support, so no market scope of this reference does.
-    assert not declares_production("arbitrum_base_bridge_and_lend")
-    assert "arbitrum_base_bridge_and_lend" not in production_references()
-
-
-def test_the_declaration_and_a_qualifying_run_select_the_bridge_references(monkeypatch):
-    """Two edits put a bridge reference into the production rehearsal: the source chain's
-    declaration, and leaving UNREHEARSED after a hosted run rehearsed it. The switch
-    alone selects neither for the default rehearsal; the hosted qualification names
-    them as its own subjects."""
+def test_both_bridge_references_are_in_the_production_rehearsal_and_the_weekly_matrix():
+    """The source chain declares production, so both references are rehearsed by default
+    and the hosted qualification holds their cell. Every other pinned chain declares its
+    modes with no reference behind it, an exception accepted for Across alone, so the
+    weekly selection leaves those cells out by name and owes them no reference."""
     from almanak.connectors.across import support
-    from almanak.connectors.support import RunMode
     from scripts.ci import fork_qualification_matrix as matrix
     from tests.strategy_fork import rehearsal
 
     bridges = {"across_usdc_arbitrum_base_bridge", "arbitrum_base_bridge_and_lend"}
-    cell = ("across", "eip155:42161")
-    assert bridges <= rehearsal.UNREHEARSED and support.PRODUCTION_SOURCES == ()
-    assert not bridges & set(rehearsal.production_references())
-    assert cell not in matrix.production_references()
-    with pytest.raises(ValueError, match="no production EOA support declared"):
-        rehearsal.production_references(frozenset(bridges))
-
-    monkeypatch.setattr(support, "PRODUCTION_SOURCES", support.FORK_SOURCES)
-    # The switch alone: declared, and still not in the default rehearsal selection.
+    assert support.PRODUCTION_SOURCES == support.FORK_SOURCES
+    assert not bridges & rehearsal.UNREHEARSED
     assert all(rehearsal.declares_production(name) for name in bridges)
-    assert not bridges & set(rehearsal.production_references())
-    assert bridges <= set(rehearsal.production_references(frozenset(bridges)))
-    weekly = matrix.production_references()
-    assert set(weekly[cell]) == bridges
-    # The destination chain declares nothing, so it is no cell and owes no reference.
-    assert ("across", "eip155:8453") not in weekly
-    entries = matrix.matrix(sorted(bridges), rehearsal=True, lifecycle=False)
-    assert all(entry["rehearsal"] and entry["qualify"] and entry["nodes"] for entry in entries)
-
-    # The printed support row is coherent with the modes it now declares.
-    source, destination = support.candidate_support()
-    assert source.modes == (RunMode.FORK, RunMode.PRODUCTION, RunMode.BACKTEST)
-    text = " | ".join(source.restrictions)
-    assert "fork runs, production runs and economic backtests only" in text
-    assert "no production run" not in text and "backtests only, as" in text
-    assert "a production run signs the venue's own quote" in text
-    assert "a fork run asks no venue" in text
-    assert destination.modes == () and "no run mode" in " | ".join(destination.restrictions)
-    # Once rehearsed and removed from the list, the default selection holds both.
-    monkeypatch.setattr(rehearsal, "UNREHEARSED", rehearsal.UNREHEARSED - bridges)
     assert bridges <= set(rehearsal.production_references())
+    weekly = matrix.production_references()
+    assert set(weekly[("across", "eip155:42161")]) == bridges
+    unproven = matrix.declared_without_proof()
+    assert unproven == {("across", str(c)) for c in support.declared_without_proof()}
+    assert ("across", "eip155:8453") in unproven and not unproven & set(weekly)
+    assert {c for c in unproven if c[0] != "across"} == set()
+    # The QA catalog leaves the same cells out, and still owes the proven one.
+    from tests.qa import catalog
+
+    left_out = catalog.declared_without_proof()
+    assert {(name, str(chain)) for name, chain in left_out} == unproven
+    owed = {(str(o.connector), str(o.chain)) for o in catalog.required()}
+    assert ("across", "eip155:42161") in owed and not owed & unproven
+    entries = matrix.matrix(sorted(bridges), rehearsal=True, lifecycle=False)
+    assert all(entry["rehearsal"] and entry["nodes"] for entry in entries)
+
+
+def test_without_the_declaration_no_bridge_reference_is_rehearsed(monkeypatch):
+    """The declaration alone selects them: with it withdrawn, neither is a production
+    reference and the cell leaves the weekly matrix."""
+    from almanak.connectors.across import support
+    from scripts.ci import fork_qualification_matrix as matrix
+    from tests.strategy_fork import rehearsal
+
+    monkeypatch.setattr(support, "PRODUCTION_SOURCES", ())
+    bridges = {"across_usdc_arbitrum_base_bridge", "arbitrum_base_bridge_and_lend"}
+    assert not any(rehearsal.declares_production(name) for name in bridges)
+    assert not bridges & set(rehearsal.production_references())
+    assert ("across", "eip155:42161") not in matrix.production_references()
 
 
 def test_the_support_row_states_the_modes_it_declares_and_no_other(monkeypatch):
     from almanak.connectors.across import support
+    from almanak.connectors.support import RunMode
 
-    source, _ = support.candidate_support()
+    source, destination = support.candidate_support()[:2]
+    assert source.modes == (RunMode.FORK, RunMode.PRODUCTION, RunMode.BACKTEST)
     text = " | ".join(source.restrictions)
-    assert "fork runs and economic backtests only" in text and "no production run" in text
-    assert "a production run" not in text
+    assert "fork runs, production runs and economic backtests only" in text
+    assert "no production run" not in text
+    assert "a production run signs the venue's own quote" in text
+    assert "a fork run asks no venue" in text and "a backtest models" in text
+    # Every pinned chain declares the same modes; only the unproven ones say so.
+    assert destination.modes == source.modes
+    assert support.WITHOUT_PROOF[0] in destination.restrictions
+    assert support.WITHOUT_PROOF[0] not in source.restrictions
+    # Each mode's sentence follows its declaration and nothing else.
+    monkeypatch.setattr(support, "PRODUCTION_SOURCES", ())
+    without = " | ".join(support.candidate_support()[0].restrictions)
+    assert "fork runs and economic backtests only" in without and "no production run" in without
+    assert "a production run" not in without
     monkeypatch.setattr(support, "BACKTEST_STARTS", {})
     alone = " | ".join(support.candidate_support()[0].restrictions)
-    assert "fork runs only, as the source of a route to eip155:8453; no production run" in alone
+    assert (
+        "fork runs only, as the source of a route to another pinned chain; no production run"
+        in alone
+    )
     assert "a backtest models" not in alone
 
 
@@ -772,3 +841,105 @@ def test_the_composed_fork_keeper_settles_transfers_through_the_bridge_component
     assert keeper.align(state, 60) == 65
     assert tuple(keeper.settle(state)) == ({"advanced_seconds": 0},)
     assert seen == [(state.config.component(ACROSS), (transfer,))]
+
+
+def across_reference_sources() -> dict:
+    """Each chain a converted reference bridges from, with the references that do."""
+    from almanak.configuration.unresolved import read_inputs
+    from scripts.ci.check_strategies import CONVERTED, ROOT, named_connectors
+
+    sources: dict = {}
+    for name in sorted(CONVERTED):
+        config = ROOT / "strategies" / name / "config.yaml"
+        if "across" not in named_connectors(config):
+            continue
+        for market in read_inputs(config).inputs.markets.values():
+            if str(market.connector) == "across":
+                sources.setdefault(market.chain, set()).add(name)
+    return sources
+
+
+def test_a_proven_source_chain_has_a_rehearsed_reference_that_sends_from_it():
+    """`PROVEN_SOURCES` alone decides which cells owe their proofs, so a chain cannot be
+    named there without a reference that bridges from it, is in the default production
+    rehearsal and is a subject of the weekly matrix."""
+    from almanak.connectors.across import support
+    from scripts.ci import fork_qualification_matrix as matrix
+    from tests.strategy_fork import rehearsal
+
+    sources = across_reference_sources()
+    rehearsed, weekly = set(rehearsal.production_references()), matrix.production_references()
+    assert support.PROVEN_SOURCES
+    for chain in support.PROVEN_SOURCES:
+        names = sources.get(chain, set())
+        assert names, f"{chain} is proven without a reference that bridges from it"
+        assert names & rehearsed, f"no reference from {chain} is rehearsed"
+        assert names & set(weekly[("across", str(chain))])
+
+
+def test_a_reference_that_bridges_from_a_chain_makes_that_chains_proofs_owed():
+    """A reference that sends from a chain declared without proof would be exempt from
+    the catalog and the weekly run by name. Adding one must move the chain into
+    `PROVEN_SOURCES`, where its obligations are owed."""
+    from almanak.connectors.across import support
+
+    exempt = set(support.declared_without_proof())
+    sending = {chain: names for chain, names in across_reference_sources().items()}
+    assert not exempt & set(sending), {str(c): sorted(sending[c]) for c in exempt & set(sending)}
+    assert set(sending) <= set(support.PROVEN_SOURCES)
+
+
+def test_a_composed_safe_bridge_takes_each_components_grants_on_its_own_safe(
+    monkeypatch,
+    config,  # noqa: F811
+):
+    """Composition derives permissions per component and per Safe: the sending Safe
+    takes the bridge's approval and deposit, the receiving Safe only what the lending
+    allocation on it needs, and no grant of one Safe names the other's contracts."""
+    from types import SimpleNamespace
+
+    from almanak.connectors.across.operations import DEPOSIT
+    from almanak.connectors.across.permissions import identities
+    from almanak.connectors.composed.permissions import ComposedPermissions
+    from almanak.models import AccountBinding, SafeRoles, StrategyAccounts
+
+    def safe(binding):
+        fund = binding.profile.fund
+        profile = SafeRoles(
+            kind="safe_roles",
+            fund=fund,
+            operator=fund.model_copy(update={"address": "0x" + "44" * 20}),
+            roles_module="0x" + "55" * 20,
+            role_key="0x" + "66" * 32,
+        )
+        return AccountBinding(name=binding.name, profile=profile)
+
+    from almanak.connectors.across import connector
+
+    # The fixture's support names EOA accounts; a composed configuration holds each
+    # account to the profiles its connectors declare.
+    both = tuple(
+        support.model_copy(update={"account_profiles": ("eoa", "safe_roles")})
+        for support in connector.candidate_support()
+    )
+    monkeypatch.setattr(connector, "candidate_support", lambda: both)
+    accounts = StrategyAccounts(bindings=tuple(safe(b) for b in config.accounts.bindings))
+    parameters = composed(config.model_copy(update={"accounts": accounts}))
+    capabilities = declared(parameters)
+    across = parameters.component(ACROSS)
+    route = across.target("move").route
+    sending, receiving = (
+        ComposedPermissions.derive(binding.profile, capabilities) for binding in accounts.bindings
+    )
+    assert {(g.target, g.signature) for g in sending} == {
+        (USDC.reference, "approve(address,uint256)"),
+        (route.spoke_pool, DEPOSIT),
+    }
+    assert {g.target for g in receiving} == {BASE_USDC.reference, COMET}
+    assert DEPOSIT not in {g.signature for g in receiving}
+    # The receiving Safe's approval names its Comet and never a SpokePool.
+    approval = next(g for g in receiving if g.signature.startswith("approve("))
+    assert route.destination_pool.address[2:] not in approval.condition.children[0].value
+    reader = SimpleNamespace(identity=lambda address: address)
+    assert identities(across, "arb", reader) == (USDC.reference,)
+    assert identities(across, "base", reader) == ()

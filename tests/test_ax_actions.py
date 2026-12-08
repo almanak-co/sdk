@@ -80,6 +80,85 @@ def test_preview_plans_the_first_step_and_signs_nothing(desk):
     assert desk.gateway.broadcasts == [] and desk.store.load().pending is None
 
 
+def test_a_preview_lists_the_steps_of_a_supply_and_of_a_single_step_withdrawal(desk):
+    amount = desk.intent("supply").amount.amount
+    preview = ax_actions.perform(desk.service, ActionRequest("supply", amount), execute=False)
+    assert preview["steps"] == ["approve", "supply"]
+    assert preview["steps_note"] == (
+        "This request plans 2 transactions, in order: approve, then supply. "
+        "That is what it sends when nothing is refused and nothing changes in between: "
+        "each later step is planned again once the earlier one is mined, and a later step "
+        "that is refused leaves the earlier ones done. "
+        "Only the first step's gas is quoted, in `first_step`: a later step cannot be "
+        "simulated before the earlier one is mined, so its gas is not known in a preview. "
+        "Each step is its own transaction and pays its own gas."
+    )
+    desk.runtime().discard()
+    supplied = ax_actions.perform(desk.service, ActionRequest("supply", amount), execute=True)
+    # The executed steps are the ones the preview listed.
+    assert [item["operation"] for item in supplied["outcomes"]] == supplied["steps"]
+    single = ax_actions.perform(desk.service, ActionRequest("withdraw"), execute=False)
+    assert single["steps"] == ["withdraw"] and single["first_step"]["operation"]["kind"] == (
+        "withdraw"
+    )
+    assert single["steps_note"] == (
+        "This request plans one transaction: withdraw. Its gas is quoted in `first_step`."
+    )
+
+
+def test_a_request_whose_later_steps_are_not_decided_lists_none(desk):
+    class Kept:
+        def load(self):
+            raise AssertionError("an undeclared connector reads no checkpoint")
+
+    undeclared = SimpleNamespace(steps=None)
+    stated = ax_actions.stated_steps(undeclared, Kept(), "approve")
+    assert "steps" not in stated
+    assert stated["steps_note"].startswith(
+        "The first step is `approve`. The later steps of this request are not listed"
+    ) and stated["steps_note"].endswith(ax_actions.FIRST_GAS_ONLY)
+    # A statement that disagrees with the planned step, or states none, is not reported.
+    for kinds in (["supply"], None):
+        declared = SimpleNamespace(steps=lambda state, kinds=kinds: kinds)
+        assert "steps" not in ax_actions.stated_steps(declared, desk.store, "approve")
+
+
+def test_a_statement_that_disagrees_with_the_planned_step_is_left_out_of_the_preview(
+    desk, monkeypatch
+):
+    from dataclasses import replace
+
+    from almanak.connectors import direct
+
+    declared = direct.binding_for(desk.store.load().config)
+    wrong = replace(declared, steps=lambda state: ["supply", "revoke"])
+    monkeypatch.setattr(direct, "binding_for", lambda config: wrong)
+    amount = desk.intent("supply").amount.amount
+    preview = ax_actions.perform(desk.service, ActionRequest("supply", amount), execute=False)
+    # The gateway planned the approval, so the statement is held to that step.
+    assert preview["first_step"]["operation"]["kind"] == "approve" and "steps" not in preview
+    assert preview["steps_note"].startswith("The first step is `approve`.")
+
+
+def test_aave_v4_states_the_steps_its_planner_takes():
+    def state(kind, **before):
+        seen = SimpleNamespace(**before)
+        return SimpleNamespace(
+            decision=SimpleNamespace(intent=SimpleNamespace(kind=kind)),
+            plan=SimpleNamespace(before=seen),
+        )
+
+    held, none = SimpleNamespace(supplied_shares=5), SimpleNamespace(supplied_shares=0)
+    steps = aave_direct.steps
+    assert steps(state("supply", allowance=7)) == ["supply"]
+    assert steps(state("withdraw", allowance=7, position=held)) == ["withdraw", "revoke"]
+    assert steps(state("withdraw", allowance=7, position=none)) == ["revoke"]
+    backing = (SimpleNamespace(enabled=False), SimpleNamespace(enabled=True))
+    assert steps(state("borrow", collateral=backing)) == ["collateral", "borrow"]
+    # A repayment's revocation and collateral release depend on what the repayment leaves.
+    assert steps(state("repay")) is None
+
+
 def test_execute_runs_the_action_and_reports_the_position(desk):
     amount = desk.intent("supply").amount.amount
     supplied = ax_actions.perform(desk.service, ActionRequest("supply", amount), execute=True)
@@ -466,6 +545,7 @@ def test_a_withdrawal_is_complete_only_once_no_allowance_remains(recorded):
         operation=SimpleNamespace(kind="revoke"),
         success=True,
         tx_hash="0x1",
+        receipt={"blockNumber": "0x10"},
         strategy_result=lambda: SimpleNamespace(complete=True),
     )
     # The final step of a withdrawal can be the revocation, and it completes it.
@@ -494,21 +574,69 @@ def test_a_fee_refusal_on_a_later_step_still_reports_the_steps_sent(desk):
     }
 
 
-def test_an_unexpected_failure_reports_the_steps_already_sent(desk, capsys):
+def failing_after_the_approval(desk, failure):
     prepare = desk.gateway.prepare
 
     def broken(state, intent, *arguments, **options):
         if desk.kinds() == ["approve"]:
-            raise OSError("disk")
+            raise failure
         return prepare(state, intent, *arguments, **options)
 
     desk.gateway.prepare = broken
-    amount = desk.intent("supply").amount.amount
-    with pytest.raises(OSError):
-        ax_actions.perform(desk.service, ActionRequest("supply", amount), execute=True)
+    return ActionRequest("supply", desk.intent("supply").amount.amount)
+
+
+def test_an_unexpected_failure_reports_the_steps_already_sent(desk, capsys):
+    request = failing_after_the_approval(desk, KeyError("bug"))
+    with pytest.raises(KeyError):
+        ax_actions.perform(desk.service, request, execute=True)
     event = json.loads(capsys.readouterr().err)
     assert event["event"] == "steps_sent"
     assert [item["operation"] for item in event["outcomes"]] == ["approve"]
+
+
+def test_a_named_failure_after_a_mined_step_is_refused_in_the_result(desk, capsys, monkeypatch):
+    """The command's own error after an outcome is recorded does not drop the result:
+    the mined approval, `completed` and the position are reported, and the failure is
+    under `refused` with the kind the command's error document would name."""
+    request = failing_after_the_approval(desk, OSError("disk"))
+    result = ax_actions.perform(desk.service, request, execute=True)
+    assert [item["operation"] for item in result["outcomes"]] == ["approve"]
+    assert result["outcomes"][0]["transaction"]
+    assert result["executed"] and not result["completed"]
+    assert "position_after" in result
+    assert result["refused"] == {"kind": "invalid_input", "message": "disk"}
+    assert "steps_sent" not in capsys.readouterr().err
+    assert command_status(monkeypatch, result) == 1
+
+
+def test_a_failure_after_the_request_closed_exits_0_with_the_result(recorded, monkeypatch, capsys):
+    """Every step mined and recorded, then the command's error, as a lost lease on the
+    acknowledgement of the last outcome: the request is complete and the command says so."""
+
+    def lost(interrupt):
+        raise RuntimeError("coordinator lease is superseded: another coordinator took it")
+
+    monkeypatch.setattr(ax_actions, "position", lambda state: {"held": True})
+    runtime = SimpleNamespace(
+        execute=lost, journal=SimpleNamespace(load=lambda: recorded), refused=None
+    )
+    # The capture's last request, the withdrawal, is closed in the record.
+    start = len(recorded.outcomes) - 1
+    assert recorded.outcomes[start].operation.kind == "withdraw"
+    result = ax_actions.executed(runtime, start, lambda: None)
+    assert [item["operation"] for item in result["outcomes"]] == ["withdraw"]
+    assert result["executed"] and result["completed"] and "refused" not in result
+    assert result["position_after"] == {"held": True}
+    assert capsys.readouterr().err == ""
+    assert command_status(monkeypatch, result) == 0
+    # Without an outcome of this request there is nothing to report but the failure.
+    with pytest.raises(RuntimeError, match="superseded"):
+        ax_actions.executed(runtime, len(recorded.outcomes), lambda: None)
+    # An unreadable record reports nothing and keeps the failure.
+    runtime.journal = SimpleNamespace(load=lambda: (_ for _ in ()).throw(OSError("disk")))
+    with pytest.raises(RuntimeError, match="superseded"):
+        ax_actions.executed(runtime, 0, lambda: None)
 
 
 def test_a_refusal_is_raised_when_the_record_cannot_be_read_afterwards():
@@ -553,13 +681,8 @@ def test_local_gateway_reports_storage_failures_as_the_loopback_server_does():
     assert gateway.coordinator is None
 
 
-@pytest.mark.parametrize(
-    ("execute", "completed", "status"),
-    [(False, None, 0), (True, True, 0), (True, False, 1)],
-)
-def test_exit_status_follows_completion_only_when_executing(
-    monkeypatch, capsys, execute, completed, status
-):
+def command_status(monkeypatch, result, execute=True):
+    """The exit status `ax_actions.command` gives for `result`, with its inputs stubbed."""
     monkeypatch.setattr("almanak.ax.lending_request", lambda args: SimpleNamespace(chain="c"))
     monkeypatch.setattr("almanak.connectors.direct.require_direct", lambda *a: None)
     monkeypatch.setattr(ax_actions, "read_wallet", lambda directory: {})
@@ -567,7 +690,6 @@ def test_exit_status_follows_completion_only_when_executing(
     monkeypatch.setattr(ax_actions, "action_config", lambda *a: "config")
     backend = SimpleNamespace(close=lambda: None)
     monkeypatch.setattr(ax_actions, "production_backend", lambda *a: backend)
-    result = {"executed": execute} if completed is None else {"completed": completed}
     monkeypatch.setattr(ax_actions, "run", lambda *a, **k: result)
     args = SimpleNamespace(
         wallet=None,
@@ -577,7 +699,18 @@ def test_exit_status_follows_completion_only_when_executing(
         amount=1,
         execute=execute,
     )
-    assert ax_actions.command(args) == status
+    return ax_actions.command(args)
+
+
+@pytest.mark.parametrize(
+    ("execute", "completed", "status"),
+    [(False, None, 0), (True, True, 0), (True, False, 1)],
+)
+def test_exit_status_follows_completion_only_when_executing(
+    monkeypatch, capsys, execute, completed, status
+):
+    result = {"executed": execute} if completed is None else {"completed": completed}
+    assert command_status(monkeypatch, result, execute) == status
     assert json.loads(capsys.readouterr().out) == result
 
 
@@ -875,6 +1008,31 @@ def test_an_outcome_reports_a_wallet_movement_it_does_not_explain(recorded):
     assert "accounting_issues" not in ax_actions.outcome_summary(supply)
     flagged = supply.model_copy(update={"accounting_issues": ("unexplained transfer",)})
     assert ax_actions.outcome_summary(flagged)["accounting_issues"] == ["unexplained transfer"]
+
+
+@pytest.mark.usefixtures("named")
+def test_an_outcome_states_the_block_its_step_was_mined_in(recorded):
+    approve, supply = outcomes_of(recorded, "approve", "supply")
+    for outcome in (approve, supply):
+        mined = int(outcome.receipt["blockNumber"], 16)
+        assert mined > 0
+        assert ax_actions.outcome_summary(outcome) == {
+            "operation": outcome.operation.kind,
+            "success": True,
+            "transaction": outcome.tx_hash,
+            "block": mined,
+        }
+    # The block comes from the retained receipt, not from the observation that followed.
+    later = supply.model_copy(update={"receipt": {**supply.receipt, "blockNumber": "0x2a"}})
+    assert ax_actions.outcome_summary(later)["block"] == 42
+    # A receipt that states no block reports none, never a zero.
+    bare = {key: value for key, value in supply.receipt.items() if key != "blockNumber"}
+    assert "block" not in ax_actions.outcome_summary(supply.model_copy(update={"receipt": bare}))
+    # Every outcome of an action's result carries it.
+    result = finished(recorded, [approve, supply])
+    assert [item["block"] for item in result["outcomes"]] == [
+        int(item.receipt["blockNumber"], 16) for item in (approve, supply)
+    ]
 
 
 def test_the_in_process_gateway_takes_renews_and_releases_the_services_lease(tmp_path, recorded):
