@@ -273,6 +273,10 @@ def verify_grant_storage(reader: AuthorityReader, profile, grant):
     if reader.storage(profile.roles_module, target_slot) != 2:
         raise DataError("authority", "target is not restricted to scoped functions")
     scope_key = bytes.fromhex(grant.target[2:]) + grant.selector + bytes(8)
+    # Periphery.unwrappers (slot 6) runs before role.targets and role.scopeConfig in
+    # Roles 2.1.0; any registered adapter bypasses the verified grant conditions.
+    if reader.storage(profile.roles_module, mapping_slot("bytes32", scope_key, 6)):
+        raise DataError("authority", "function scope has an unexpected transaction unwrapper")
     header = reader.storage(profile.roles_module, mapping_slot("bytes32", scope_key, role_slot + 2))
     if grant.condition is None:
         # Roles BufferPacker's selector-only header, with no Send/DelegateCall

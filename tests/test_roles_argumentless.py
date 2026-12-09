@@ -70,11 +70,27 @@ def test_storage_verification_requires_exact_zero_argument_header(change):
     profile, grant = fixture()
     role_slot = mapping_slot("bytes32", bytes.fromhex(profile.role_key[2:]), 4)
     target_slot = mapping_slot("address", grant.target, role_slot + 1)
+    scope_key = bytes.fromhex(grant.target[2:]) + grant.selector + bytes(8)
+    scope_slot = mapping_slot("bytes32", scope_key, role_slot + 2)
 
     def reader(header):
-        return SimpleNamespace(storage=lambda _address, slot: 2 if slot == target_slot else header)
+        slots = {target_slot: 2, scope_slot: header}
+        return SimpleNamespace(storage=lambda _address, slot: slots.get(slot, 0))
 
     verify_grant_storage(reader(1 << 216), profile, grant)
     header = 0 if change == 0 else (1 << 216) | change
     with pytest.raises(DataError, match="altered execution authority"):
         verify_grant_storage(reader(header), profile, grant)
+
+
+def test_a_registered_transaction_unwrapper_is_refused_for_zero_argument_grant():
+    profile, grant = fixture()
+    role_slot = mapping_slot("bytes32", bytes.fromhex(profile.role_key[2:]), 4)
+    target_slot = mapping_slot("address", grant.target, role_slot + 1)
+    scope_key = bytes.fromhex(grant.target[2:]) + grant.selector + bytes(8)
+    scope_slot = mapping_slot("bytes32", scope_key, role_slot + 2)
+    unwrapper_slot = mapping_slot("bytes32", scope_key, 6)
+    slots = {target_slot: 2, scope_slot: 1 << 216, unwrapper_slot: 0xDEAD}
+    reader = SimpleNamespace(storage=lambda _address, slot: slots.get(slot, 0))
+    with pytest.raises(DataError, match="transaction unwrapper"):
+        verify_grant_storage(reader, profile, grant)

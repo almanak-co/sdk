@@ -772,3 +772,56 @@ def test_the_capability_worker_reports_a_refused_value(monkeypatch, capsys):
     assert document is not None
     assert (document["error"], document["field"]) == ("invalid_config", "strategy.parameters.loops")
     assert str(refused.value) == "strategy.parameters.loops: too many"
+
+
+def test_author_source_read_refuses_symlinks_non_regular_files_and_oversized(tmp_path, monkeypatch):
+    from almanak import checks
+    from almanak import strategy as strategy_module
+    from almanak.typed_parameters import model_fields
+
+    secret = tmp_path / "secret.json"
+    secret.write_text('{"private_key": "0xdeadbeef"}\n')
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    strategy_file = workspace / "strategy.py"
+    strategy_file.write_text("def decide(ctx):\n    return None\n")
+    (workspace / "config.yaml").write_text("version: 1\n")
+
+    # Symlinked sibling parameters.py -> host JSON secret must be refused, and model_fields
+    # must never read it.
+    params_link = workspace / "parameters.py"
+    params_link.symlink_to(secret)
+    assert model_fields(strategy_file) is None
+    with pytest.raises(ValueError, match="must not be a symbolic link: parameters.py"):
+        StrategyDefinition.read(strategy_file)
+    params_link.unlink()
+
+    # Symlinked sibling dashboard.py -> host secret must also be refused.
+    dash_link = workspace / "dashboard.py"
+    dash_link.symlink_to(secret)
+    with pytest.raises(ValueError, match="must not be a symbolic link: dashboard.py"):
+        StrategyDefinition.read(strategy_file)
+    dash_link.unlink()
+
+    # Symlinked strategy.py itself must be refused before resolution.
+    strategy_file.unlink()
+    strategy_file.symlink_to(secret)
+    assert model_fields(strategy_file) is None
+    with pytest.raises(ValueError, match="must not be a symbolic link: strategy.py"):
+        StrategyDefinition.read(strategy_file)
+    with pytest.raises(ValueError, match="must not be a symbolic link: strategy.py"):
+        checks.selected_paths(Namespace(directory=workspace))
+    strategy_file.unlink()
+
+    # Non-regular sibling (directory named parameters.py) is refused.
+    strategy_file.write_text("def decide(ctx):\n    return None\n")
+    (workspace / "parameters.py").mkdir()
+    with pytest.raises(ValueError, match="must be a regular file: parameters.py"):
+        StrategyDefinition.read(strategy_file)
+    (workspace / "parameters.py").rmdir()
+
+    # Oversized author source is refused before compiling.
+    monkeypatch.setattr(strategy_module, "MAX_BYTES", 32)
+    strategy_file.write_text("# " + "x" * 64 + "\n")
+    with pytest.raises(ValueError, match="exceeds 32 bytes: strategy.py"):
+        StrategyDefinition.read(strategy_file)
