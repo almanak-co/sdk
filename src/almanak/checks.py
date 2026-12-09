@@ -42,6 +42,8 @@ def selected_paths(args):
         raise ValueError(
             "author configuration must be YAML; runtime artifacts use service commands"
         )
+    if strategy.is_symlink():
+        raise ValueError(f"author source must not be a symbolic link: {strategy.name}")
     args.config, args.strategy = config.resolve(), strategy.resolve()
     return args.config, args.strategy
 
@@ -326,7 +328,11 @@ def online_check(document, definition, operator, context, args, stages, backtest
                 document, definition, progress, stages, normalized=args.normalized
             )
             findings = market_findings(
-                report["_prepared"].parameters, operator, args, progress.context.mode
+                report["_prepared"].parameters,
+                operator,
+                args,
+                progress.context.mode,
+                () if progress.result is None else progress.result.markets,
             )
             prepend_warnings(report, findings)
             try:
@@ -350,8 +356,8 @@ def online_check(document, definition, operator, context, args, stages, backtest
     return report
 
 
-def market_findings(parameters, operator, args, mode):
-    """Gas price warnings at the market read now through the operator's providers.
+def market_findings(parameters, operator, args, mode, markets=()):
+    """Gas price and historical-state warnings read through the operator's providers.
 
     Backtests have no current market. These reads run outside any stage, so nothing
     they raise may escape: an unexpected failure, including closing a reader, becomes
@@ -369,6 +375,14 @@ def market_findings(parameters, operator, args, mode):
             warnings = market_gas_warnings(
                 getattr(parameters, "gas", ()), reads.gas_price, reads.window_bid, reads.l1_fee
             )
+            if (
+                mode == RunMode.PRODUCTION
+                and operator is not None
+                and any(
+                    m in getattr(operator, "modes", ()) for m in (RunMode.FORK, RunMode.BACKTEST)
+                )
+            ):
+                warnings.extend(historical_state_warnings(reads, markets))
     except Exception as error:
         warnings = warnings + [
             warning(
@@ -377,6 +391,23 @@ def market_findings(parameters, operator, args, mode):
                 f"the current gas price was not fully checked: {type(error).__name__}: {error}",
             )
         ]
+    return warnings
+
+
+def historical_state_warnings(reads, markets) -> list[dict]:
+    """Warn on production checks when a fork/backtest-capable operator lacks historical state."""
+    from almanak.check_warnings import warning
+    from almanak.gateway.ethereum import DataError
+    from almanak.gateway.fork_compatibility import fork_contracts, probe_historical_state
+
+    warnings: list[dict] = []
+    for chain, entries in fork_contracts(markets).items():
+        contract = next(iter(entries))
+        reader, head = reads.pinned(chain)
+        try:
+            probe_historical_state(reader, chain, head.number, contract)
+        except DataError as error:
+            warnings.append(warning("historical_state", "operator.networks", str(error)))
     return warnings
 
 

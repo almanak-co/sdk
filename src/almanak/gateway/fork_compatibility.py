@@ -23,6 +23,8 @@ UNSUPPORTED_ON_FORK = "unsupported_on_fork"
 DELEGATION_PREFIX = "ef0100"
 DELEGATION_HEX_LENGTH = 2 * 23
 SHOWN_CODE_BYTES = 4
+# Blocks behind head probed to verify a provider retains historical state for forks/backtests.
+HISTORICAL_STATE_DEPTH = 100_000
 
 # Reads every contract of one chain and answers their codes in the same order.
 CodeReader = Callable[[ChainId, Sequence[str]], Sequence[Any]]
@@ -118,6 +120,26 @@ def require_fork_executable(read_codes: CodeReader, contracts: dict) -> None:
         raise UnsupportedOnFork(offenders)
 
 
+def probe_historical_state(reader: Any, chain: ChainId, head_number: int, contract: str) -> None:
+    """Verify the provider serves historical state `HISTORICAL_STATE_DEPTH` blocks behind head."""
+    probe_block = max(0, head_number - HISTORICAL_STATE_DEPTH)
+    try:
+        code = reader._rpc("eth_getCode", [contract, hex(probe_block)])
+    except DataError as error:
+        raise DataError(
+            "historical_state",
+            f"provider for {chain} did not serve historical state at block {probe_block} "
+            f"({head_number - probe_block} blocks behind head {head_number}): {error}; "
+            "fork runs and economic backtests require an archive provider",
+            code=error.code,
+        ) from error
+    if not isinstance(code, str) or not code.startswith("0x"):
+        raise DataError(
+            "historical_state",
+            f"provider for {chain} returned invalid historical state at block {probe_block}",
+        )
+
+
 def check_provider_code(plan: Any, markets: Iterable[Any], env_file: Path) -> None:
     """The online check: one batch per chain through the operator's provider at the fork block."""
     from almanak.gateway.fork_config import provider_endpoint
@@ -131,6 +153,9 @@ def check_provider_code(plan: Any, markets: Iterable[Any], env_file: Path) -> No
             endpoint = provider_endpoint(target.provider, env_file)
             reader = stack.enter_context(mainnet_reader(chain, endpoint))
             reader.verify_chain()
+            if target.block == "latest":
+                head = reader.pin_block("latest")
+                probe_historical_state(reader, chain, head.number, contracts[0])
             selector: Any = (
                 target.block
                 if target.block == "latest"
