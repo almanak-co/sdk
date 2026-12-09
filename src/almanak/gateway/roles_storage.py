@@ -109,8 +109,9 @@ class AuthorityReader:
     def prefetch(self, reads):
         calls = [(method, [*params, self.tag]) for method, params in reads]
         size = batch_size(self)
-        chunks = (calls[offset : offset + size] for offset in range(0, len(calls), size))
-        results = [r for chunk in self.batches(chunks, 1, tolerant=True) for r in chunk]
+        chunks = [calls[offset : offset + size] for offset in range(0, len(calls), size)]
+        in_flight = max(1, min(4, len(chunks)))
+        results = [r for chunk in self.batches(chunks, in_flight, tolerant=True) for r in chunk]
         for (method, params), result in zip(calls, results, strict=True):
             if result is not UNREAD:
                 self.prefetched[read_key(method, params)] = result

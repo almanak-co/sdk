@@ -46,6 +46,17 @@ its changelog is on the `v2` branch.
   `backtest/recent.py` and `markets.py` use the hardened YAML loader; `ax_discovery.py`
   bounds vendor and on-chain text; and external HTTP readers stream responses within
   explicit byte and JSON recursion limits.
+- Hot-path EVM execution and auditing batch independent pinned reads and cut redundant
+  RPC round trips: `EthereumReader.batch_many` dispatches bounded concurrent JSON-RPC
+  batches (respecting `provider_limit`), `EvmGateway.audit_outcomes` batches receipt
+  and deduplicated block-header audits, `estimate_execution` and `require_nonce_unused`
+  batch `latest`/`pending` nonce counts, `AuthorityReader.prefetch` runs up to 4
+  batches in flight, and `payer_balance` reuses the already-validated submission
+  snapshot within the same broadcast request. Operators on higher-latency links may
+  configure `ALMANAK_GATEWAY_TIMEOUT_SECONDS` (10 to 600 s, default 60 s), scaling the
+  gateway's read deadline in lockstep. `EthereumReader` also guards its header/proof
+  caches with a lock, disables env proxies on local transports, and enforces JSON
+  response size and recursion bounds (#97).
 - A direct `almanak ax --execute` action, or a strategy run, no longer ends with
   `gateway coordinator heartbeat failed` because its own send was slow. A broadcast
   sends while the gateway holds the journal's write lock, and no lease renewal can be
