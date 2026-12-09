@@ -891,7 +891,7 @@ def test_ethereum_reader_local_transport_disables_env_proxies_and_bounds_json(mo
 
 
 def test_audit_outcomes_batches_receipts_and_deduplicated_headers():
-    from almanak.gateway.execution import audit_outcomes_batched
+    from almanak.gateway.execution import EvmGateway, audit_outcomes_batched
     from almanak.gateway.request_scope import request_scope
     from almanak.models import Block
 
@@ -945,10 +945,23 @@ def test_audit_outcomes_batches_receipts_and_deduplicated_headers():
         )
         with request_scope() as scope:
             # Verify chain once, then 10 receipts + 5 unique headers go in 1 batched round trip.
-            audit_outcomes_batched(reader, list(outcomes))
-        assert scope.round_trips == 2
-        assert scope.rpc["eth_getTransactionReceipt"] == 10
-        assert scope.rpc["eth_getBlockByNumber"] == 5
+            backend = object.__new__(EvmGateway)
+            backend.reader = reader
+            backend.guard = lambda: None
+            backend.config = SimpleNamespace()
+            backend_connector = SimpleNamespace(requests=None, external_effects=None)
+            type_backup = EvmGateway.connector
+            try:
+                EvmGateway.connector = property(lambda _self: backend_connector)  # type: ignore[assignment]
+                backend.audit_outcomes(SimpleNamespace(outcomes=outcomes))
+                assert scope.round_trips == 2
+                assert scope.rpc["eth_getTransactionReceipt"] == 10
+                assert scope.rpc["eth_getBlockByNumber"] == 5
+
+                # Single outcome uses sequential path cleanly.
+                backend.audit_outcomes(SimpleNamespace(outcomes=outcomes[:1]))
+            finally:
+                EvmGateway.connector = type_backup  # type: ignore[assignment]
 
         # A missing receipt or altered block hash still raises reorganization.
         bad_block = outcomes[0].after.block.model_copy(update={"hash": "0x" + "ff" * 32})
@@ -959,6 +972,128 @@ def test_audit_outcomes_batches_receipts_and_deduplicated_headers():
         )
         with pytest.raises(DataError, match="absent from this chain history"):
             audit_outcomes_batched(reader, [bad_outcome, outcomes[1]])
+    finally:
+        client.close()
+
+
+def test_prove_caches_context_proof_and_prefetch_parallelizes_chunks():
+    from almanak.gateway.roles_storage import ReadPlan
+
+    chain = FakeChain(START + 5)
+    head_header = chain.headers[START + 5]
+    probe_word = (
+        int(head_header["timestamp"], 16).to_bytes(32, "big")
+        + int(head_header["number"], 16).to_bytes(32, "big")
+        + bytes.fromhex(head_header["parentHash"][2:])
+    )
+    probe_calls = 0
+    sizes: list[int] = []
+
+    def respond(request):
+        nonlocal probe_calls
+        body = json.loads(request.content)
+        if isinstance(body, list):
+            sizes.append(len(body))
+        items = body if isinstance(body, list) else [body]
+        rows = []
+        for item in items:
+            method, params = item["method"], item["params"]
+            if method == "eth_call":
+                probe_calls += 1
+                result = "0x" + probe_word.hex()
+            elif method == "eth_getStorageAt":
+                result = "0x" + "0" * 63 + "1"
+            else:
+                result = chain.result(method, params)
+            rows.append({"jsonrpc": "2.0", "id": item["id"], "result": result})
+        return httpx.Response(200, json=rows if isinstance(body, list) else rows[0])
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    try:
+        reader = EthereumReader(MAINNET, "https://fixture.invalid", client=client)
+        pinned = reader.pin_block("latest")
+        reader._verify_context = True
+        reader._remember(head_header)
+        assert reader._prove(head_header["hash"]) == START + 5
+        assert reader._prove(head_header["hash"]) == START + 5
+        assert probe_calls == 1
+
+        # Multi-chunk AuthorityReader.prefetch runs bounded concurrent batches.
+        reader._verify_context = False
+        reader.provider_limit = SimpleNamespace(maximum=2, admit=lambda _n: None)
+        plan = ReadPlan()
+        plan.reads = tuple(("eth_getStorageAt", ("0x" + "aa" * 20, hex(i))) for i in range(5))
+        prefetched = AuthorityReader(reader, pinned, plan)
+        assert len(prefetched.prefetched) == 5
+        assert sizes == [2, 2, 1]
+    finally:
+        client.close()
+
+
+def test_check_submission_and_estimate_execution_batch_nonce_and_reuse_current():
+    from almanak.gateway.execution import EvmGateway
+    from almanak.gateway.request_scope import request_scope
+
+    calls = []
+    pending_count = "0x7"
+
+    def respond(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if isinstance(body, list):
+            rows = []
+            for m in body:
+                val = pending_count if m["params"][1] == "pending" else "0x7"
+                rows.append({"jsonrpc": "2.0", "id": m["id"], "result": val})
+            return httpx.Response(200, json=rows)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": "0x1"})
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    try:
+        reader = EthereumReader(MAINNET, "https://fixture.invalid", client=client)
+        submitter = SimpleNamespace(address="0x" + "ab" * 20)
+        backend = object.__new__(EvmGateway)
+        backend.reader = reader
+        backend.config = SimpleNamespace(
+            accounts=SimpleNamespace(
+                binding=lambda _acct: SimpleNamespace(profile=SimpleNamespace(submitter=submitter))
+            )
+        )
+        observed = []
+        backend.observe = lambda state: observed.append(state) or ()
+        backend.own_observer = lambda pending: None
+        backend.verify_authority = lambda permissions, account: None
+        backend.expired_at_head = lambda op: False
+        backend.validate_current = lambda pending: SimpleNamespace(native_balance=42)
+        backend.prepare_fees = lambda state, op, before, tx, attempt_id: {"gas": 21000}
+
+        pending = SimpleNamespace(
+            tx_hash="0x" + "12" * 32,
+            nonce=7,
+            operation=SimpleNamespace(account="main"),
+        )
+        with request_scope():
+            backend.check_submission(pending, "manifest")
+            assert backend.payer_balance(SimpleNamespace(pending=pending)) == 42
+        assert observed == []
+
+        execution = SimpleNamespace(
+            submitter=submitter,
+            to="0x" + "cd" * 20,
+            value=0,
+            data="0x",
+            binding=SimpleNamespace(profile=SimpleNamespace()),
+        )
+        nonce, fees = backend.estimate_execution(
+            SimpleNamespace(released=()), pending.operation, SimpleNamespace(), execution
+        )
+        assert (nonce, fees) == (7, {"gas": 21000})
+
+        pending_count = "0x8"
+        with pytest.raises(DataError, match="unknown pending transaction"):
+            backend.estimate_execution(
+                SimpleNamespace(released=()), pending.operation, SimpleNamespace(), execution
+            )
     finally:
         client.close()
 
