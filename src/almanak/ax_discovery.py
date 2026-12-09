@@ -101,6 +101,7 @@ class PoolCandidate:
     tokens: tuple[str | None, str | None]
     liquidity_usd: str | None
     volume_24h_usd: str | None
+    fee_pips: int | None = None
 
     def report(self) -> dict:
         return {
@@ -183,16 +184,19 @@ def pool_candidate(row: dict, chain: ChainId) -> PoolCandidate | None:
     ):
         return None
     volume = attributes.get("volume_usd")
+    raw_name = attributes.get("name")
+    fee_pips = vendor_fee(raw_name if isinstance(raw_name, str) and len(raw_name) <= 256 else None)
     return PoolCandidate(
         pool=pool.lower(),
         vendor_dex=dex,
-        name=pool_name(attributes.get("name")),
+        name=pool_name(raw_name),
         tokens=(
             token_address(related(row, "base_token"), chain),
             token_address(related(row, "quote_token"), chain),
         ),
         liquidity_usd=usd(attributes.get("reserve_in_usd")),
         volume_24h_usd=usd(volume.get("h24")) if isinstance(volume, dict) else None,
+        fee_pips=fee_pips,
     )
 
 
@@ -802,7 +806,7 @@ def without_selection(summary: dict) -> dict:
 
 
 def v4_selection(chain: ChainId, pool: PoolCandidate):
-    fee = vendor_fee(pool.name)
+    fee = pool.fee_pips if pool.fee_pips is not None else vendor_fee(pool.name)
     if fee not in V4_SPACING or None in pool.tokens:
         return None
     currencies = sorted(

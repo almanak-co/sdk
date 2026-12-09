@@ -134,6 +134,7 @@ def test_vendor_rows_parse_into_candidates_or_are_skipped():
         tokens=(WETH, USDC),
         liquidity_usd="1000.00",
         volume_24h_usd="10.00",
+        fee_pips=500,
     )
     broken = pool_row("0x1234", "uniswap-v3-base", WETH, USDC)
     assert pool_candidate(broken, BASE) is None
@@ -1367,3 +1368,18 @@ def test_hostile_vendor_and_onchain_token_text_is_omitted():
         "Bridged USDC (Stargate)",
         "bridged-usd-coin",
     )
+
+
+def test_v4_pool_keeps_bounded_fee_when_display_name_is_omitted():
+    identifier = v4_id(500, 10)
+    row = pool_row(identifier, "uniswap-v4-base", WETH, USDC, name="WETH / USDC 🚀 0.05%")
+    parsed = pool_candidate(row, BASE)
+    assert parsed is not None
+    assert parsed.name is None
+    assert parsed.fee_pips == 500
+    assert parsed.report()["name"] is None
+    selection = ax_discovery.v4_selection(BASE, parsed)
+    assert selection is not None
+    assert selection.fee == 500
+    assert selection.tick_spacing == 10
+    assert ax_discovery.key_id(selection.chain, selection.key) == identifier

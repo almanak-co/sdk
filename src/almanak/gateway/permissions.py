@@ -15,6 +15,7 @@ from almanak.gateway.roles_storage import (
     AuthorityReader,
     mapping_slot,
     verify_grant_storage,
+    verify_grant_unwrapper,
     verify_wiring,
 )
 from almanak.gateway.routing import backend_for
@@ -110,6 +111,8 @@ def generate(config, strategy, backend, *, connector, prepared=None) -> Permissi
         else:
             assigned = operator_assigned(reader, binding.profile)
             verify_wiring(reader, binding.profile, operator_enabled=assigned)
+            for grant in partition.grants:
+                verify_grant_unwrapper(reader, binding.profile, grant)
             bundle = installation_bundle(partition, assign_operator=not assigned)
             partition = partition.model_copy(update={"transactions": bundle})
         partitions.append(partition)

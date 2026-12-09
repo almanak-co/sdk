@@ -186,8 +186,12 @@ def test_a_default_role_for_the_operator_is_refused(verify_partition):
         verify_partition(Reader({**INSTALLED, default: 1}, modules=(OPERATOR,)))
 
 
-def test_a_registered_transaction_unwrapper_is_refused(verify_partition):
+def test_a_registered_transaction_unwrapper_is_refused(generate, verify_partition):
     scope_key = bytes.fromhex(TARGET[2:]) + GRANT.selector + bytes(8)
     unwrapper = mapping_slot("bytes32", scope_key, 6)
-    with pytest.raises(DataError, match="transaction unwrapper"):
+    adapter = "0x" + "00" * 19 + "01"
+    with pytest.raises(DataError, match=f"transaction unwrapper {adapter}"):
         verify_partition(Reader({**INSTALLED, unwrapper: 1}, modules=(OPERATOR,)))
+    # Pending generation refuses the same unwrapper instead of exporting a dead-end bundle.
+    with pytest.raises(DataError, match=f"transaction unwrapper {adapter}"):
+        generate(Reader({unwrapper: 1}))

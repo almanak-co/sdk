@@ -57,6 +57,17 @@ def test_write_private_refuses_symlinks_and_existing_files(tmp_path):
         write_private(fresh, "b" * 64)
 
 
+def test_write_private_preserves_owner_read_under_restrictive_umask(tmp_path):
+    restricted = tmp_path / "umask.token"
+    previous = os.umask(0o477)
+    try:
+        write_private(restricted, "c" * 64)
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(restricted.stat().st_mode) == 0o600
+    assert read_token(restricted) == "c" * 64
+
+
 def test_backtest_cli_provision_creates_token_atomically(tmp_path, monkeypatch):
     opened = record_opens(monkeypatch)
     monkeypatch.setattr(

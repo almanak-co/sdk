@@ -301,6 +301,8 @@ def test_gateway_lookups_ignores_proxy_environment(served, monkeypatch):
 
 
 def test_lookups_refuse_oversized_and_deeply_nested_json(env_file, monkeypatch):
+    import json
+
     from almanak.gateway import http_bounds
 
     deep = "[" * 10_000 + "]" * 10_000
@@ -327,6 +329,7 @@ def test_lookups_refuse_oversized_and_deeply_nested_json(env_file, monkeypatch):
 
     monkeypatch.setattr(http_bounds, "MAX_RESPONSE_BYTES", 8192)
     monkeypatch.setattr(onchain_lookup, "MAX_RESPONSE_BYTES", 8192)
+    monkeypatch.setattr(onchain_lookup, "GATEWAY_MAX_RESPONSE_BYTES", 16384)
     stream = HugeStream()
     with OnchainLookups(env_file) as lookups:
         lookups.client = httpx.Client(
@@ -336,6 +339,24 @@ def test_lookups_refuse_oversized_and_deeply_nested_json(env_file, monkeypatch):
             lookups.fetch(LookupRequest(lookup=TokenPools(chain=BASE, token=WETH)))
     assert large.value.kind == "malformed"
     assert stream.yielded < 10
+
+    # A gateway envelope expanded past the vendor cap (e.g. non-ASCII escaping) stays accepted
+    # within the gateway response budget.
+    expanded_request = LookupRequest(lookup=PoolSearch(chain=BASE, query="WETH"))
+    expanded_body = json.dumps(
+        {
+            "result": {
+                "request": expanded_request.model_dump(mode="json"),
+                "result": {"text": "é" * 1600},
+            }
+        }
+    ).encode()
+    assert 8192 < len(expanded_body) < 16384
+    with GatewayLookups("http://127.0.0.1:9", "tok") as gw:
+        gw.client = httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, content=expanded_body))
+        )
+        assert gw.fetch(expanded_request).result == {"text": "é" * 1600}
 
     gw_stream = HugeStream()
     with GatewayLookups("http://127.0.0.1:9", "tok") as gw:

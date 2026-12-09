@@ -813,6 +813,26 @@ def test_author_source_read_refuses_symlinks_non_regular_files_and_oversized(tmp
         checks.selected_paths(Namespace(directory=workspace))
     strategy_file.unlink()
 
+    # Symlinked parent directory inside the workspace must be refused before resolution
+    # even when the final file is a regular Python-compatible JSON file.
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_creds = outside_dir / "credentials.json"
+    outside_creds.write_text('{"api_key": "secret-outside"}\n')
+    linked_dir = workspace / "linked"
+    linked_dir.symlink_to(outside_dir)
+    via_link = linked_dir / "credentials.json"
+    with pytest.raises(ValueError, match="must not traverse a symbolic link: credentials.json"):
+        checks.selected_paths(Namespace(directory=workspace, strategy=via_link))
+    with pytest.raises(ValueError, match="must not traverse a symbolic link: credentials.json"):
+        strategy_module.read_author_file(via_link, root=workspace)
+    with pytest.raises(ValueError, match="must not traverse a symbolic link: credentials.json"):
+        StrategyDefinition.read(via_link)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="must not traverse a symbolic link: credentials.json"):
+        strategy_module.read_author_file(tmp_path.__class__("workspace/linked/credentials.json"))
+    linked_dir.unlink()
+
     # Non-regular sibling (directory named parameters.py) is refused.
     strategy_file.write_text("def decide(ctx):\n    return None\n")
     (workspace / "parameters.py").mkdir()

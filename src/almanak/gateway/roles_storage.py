@@ -268,16 +268,27 @@ def verify_fallback_handler(reader: AuthorityReader, safe):
         raise DataError("authority", "Safe fallback handler is not the canonical 1.4.1 handler")
 
 
+def verify_grant_unwrapper(reader: AuthorityReader, profile, grant):
+    scope_key = bytes.fromhex(grant.target[2:]) + grant.selector + bytes(8)
+    # Periphery.unwrappers (slot 6) runs before role.targets and role.scopeConfig in
+    # Roles 2.1.0; any registered adapter bypasses the verified grant conditions.
+    unwrapper = reader.storage(profile.roles_module, mapping_slot("bytes32", scope_key, 6))
+    if unwrapper:
+        adapter = slot_address(unwrapper)
+        raise DataError(
+            "authority",
+            f"function scope {grant.target} 0x{grant.selector.hex()} has an unexpected "
+            f"transaction unwrapper {adapter}",
+        )
+
+
 def verify_grant_storage(reader: AuthorityReader, profile, grant):
     role_slot = mapping_slot("bytes32", bytes.fromhex(profile.role_key[2:]), 4)
     target_slot = mapping_slot("address", grant.target, role_slot + 1)
     if reader.storage(profile.roles_module, target_slot) != 2:
         raise DataError("authority", "target is not restricted to scoped functions")
+    verify_grant_unwrapper(reader, profile, grant)
     scope_key = bytes.fromhex(grant.target[2:]) + grant.selector + bytes(8)
-    # Periphery.unwrappers (slot 6) runs before role.targets and role.scopeConfig in
-    # Roles 2.1.0; any registered adapter bypasses the verified grant conditions.
-    if reader.storage(profile.roles_module, mapping_slot("bytes32", scope_key, 6)):
-        raise DataError("authority", "function scope has an unexpected transaction unwrapper")
     header = reader.storage(profile.roles_module, mapping_slot("bytes32", scope_key, role_slot + 2))
     if grant.condition is None:
         # Roles BufferPacker's selector-only header, with no Send/DelegateCall

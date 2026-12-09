@@ -320,14 +320,17 @@ def test_seccomp_denies_hardened_syscalls_and_fails_closed_on_missing_core():
     assert expected_added <= set(worker_policy.DENIED_SYSCALLS)
 
     class FakeSeccomp:
-        def __init__(self, missing=()):
+        def __init__(self, missing=(), pseudo=()):
             self.missing = set(missing)
+            self.pseudo = set(pseudo)
             self.rules = []
 
         def seccomp_syscall_resolve_name(self, raw_name):
             name = raw_name.decode()
             if name in self.missing:
                 return -1
+            if name in self.pseudo:
+                return -10076
             return abs(hash(name)) % 1000
 
         def seccomp_rule_add(self, ctx, action, number, arg_count):
@@ -337,6 +340,12 @@ def test_seccomp_denies_hardened_syscalls_and_fails_closed_on_missing_core():
     for core in worker_policy.CORE_DENIED_SYSCALLS:
         with pytest.raises(RuntimeError, match=f"could not resolve {core}"):
             worker_policy.install_rules(FakeSeccomp(missing={core}), object())
+
+    # On Linux aarch64, libseccomp returns negative pseudo numbers (< -1) for
+    # legacy syscalls like fork and vfork that do not exist on that architecture.
+    aarch64 = FakeSeccomp(pseudo={"fork", "vfork"})
+    worker_policy.install_rules(aarch64, object())
+    assert len(aarch64.rules) == len(worker_policy.DENIED_SYSCALLS) - 2
 
     optional = FakeSeccomp(missing={"lookup_dcookie"})
     worker_policy.install_rules(optional, object())
@@ -350,10 +359,18 @@ def test_seccomp_blocks_execve_inside_restricted_child():
         "from almanak.worker_policy import restrict_child\n"
         "restrict_child()\n"
         "try:\n"
-        "    os.execve('/bin/true', ['true'], {})\n"
+        "    os.execve('/bin/false', ['false'], {})\n"
         "except OSError as error:\n"
         "    assert error.errno == errno.EPERM, error\n"
+        "    print('execve-blocked')\n"
         "else:\n"
         "    raise AssertionError('execve was not blocked')\n"
     )
-    subprocess.run([sys.executable, "-c", probe], check=True, timeout=30)
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.stdout.strip() == "execve-blocked"

@@ -27,12 +27,61 @@ AUTHOR_MODULES = ("parameters",)
 DASHBOARD_FILE = "dashboard.py"
 
 
+def reject_symlink_components(path: Path, *, root: Path | None = None) -> None:
+    """Refuse a symbolic link at the target or any workspace-relative parent component."""
+    target = Path(path)
+    if target.is_symlink():
+        raise ValueError(f"author source must not be a symbolic link: {target.name}")
+    if root is not None:
+        abs_root = Path(os.path.abspath(root))
+        abs_target = Path(os.path.abspath(target))
+        if abs_target.is_relative_to(abs_root):
+            cursor = abs_root
+            for part in abs_target.relative_to(abs_root).parts:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    raise ValueError(
+                        f"author source must not traverse a symbolic link: {target.name}"
+                    )
+            return
+    if not target.is_absolute():
+        cursor = Path()
+        for part in target.parts:
+            cursor = cursor / part
+            if part not in (".", "..") and cursor.is_symlink():
+                raise ValueError(f"author source must not traverse a symbolic link: {target.name}")
+    elif target.parent.is_symlink():
+        raise ValueError(f"author source must not traverse a symbolic link: {target.name}")
+
+
+def _open_under_root(abs_root: Path, relative: Path, flags: int) -> int:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    parent_fd = os.open(abs_root, dir_flags)
+    try:
+        for part in relative.parts[:-1]:
+            next_fd = os.open(part, dir_flags | os.O_NOFOLLOW, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = next_fd
+        return os.open(relative.parts[-1], flags, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
 def read_author_file(path: Path, *, root: Path | None = None) -> str:
     """Read an author source file without following symlinks or exceeding the worker byte cap."""
     target = Path(path)
+    reject_symlink_components(target, root=root)
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(target, flags)
+        if root is not None:
+            abs_root = Path(os.path.abspath(root))
+            abs_target = Path(os.path.abspath(target))
+            if abs_target.is_relative_to(abs_root) and abs_target != abs_root:
+                fd = _open_under_root(abs_root, abs_target.relative_to(abs_root), flags)
+            else:
+                fd = os.open(target, flags)
+        else:
+            fd = os.open(target, flags)
     except OSError as error:
         if error.errno == errno.ELOOP:
             raise ValueError(f"author source must not be a symbolic link: {target.name}") from None

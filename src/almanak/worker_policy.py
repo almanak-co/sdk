@@ -191,7 +191,9 @@ def install_rules(library, context):
     for name in DENIED_SYSCALLS:
         number = library.seccomp_syscall_resolve_name(name.encode())
         if number < 0:
-            if name in CORE_DENIED_SYSCALLS:
+            # __NR_SCMP_ERROR is -1; smaller negative values are libseccomp pseudo
+            # numbers for syscalls absent on this architecture (e.g. fork on aarch64).
+            if number == -1 and name in CORE_DENIED_SYSCALLS:
                 raise RuntimeError(f"child syscall isolation could not resolve {name}")
             continue
         if library.seccomp_rule_add(context, 0x50000 | errno.EPERM, number, 0):

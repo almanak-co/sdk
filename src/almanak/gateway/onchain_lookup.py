@@ -225,6 +225,11 @@ class VendorLookups:
         self.close()
 
 
+# Gateway envelopes wrap vendor responses and serialize with ASCII-escaped JSON,
+# which can expand non-ASCII characters up to 3x over the 4 MiB vendor body limit.
+GATEWAY_MAX_RESPONSE_BYTES = 4 * MAX_RESPONSE_BYTES
+
+
 class GatewayLookups:
     """Sends lookups to a read gateway, which holds the key. No credential is present here."""
 
@@ -245,10 +250,11 @@ class GatewayLookups:
                 },
             ) as response:
                 status = response.status_code
-                payload = read_json(response)
+                payload = read_json(response, limit=GATEWAY_MAX_RESPONSE_BYTES)
         except ResponseTooLarge:
             raise DataError(
-                "malformed", f"lookup: gateway response exceeds {MAX_RESPONSE_BYTES} bytes"
+                "malformed",
+                f"lookup: gateway response exceeds {GATEWAY_MAX_RESPONSE_BYTES} bytes",
             ) from None
         except (httpx.HTTPError, ValueError, RecursionError):
             raise DataError("gateway_unavailable", "lookup: read gateway request failed") from None

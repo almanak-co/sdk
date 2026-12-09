@@ -35,6 +35,8 @@ STAGES = (
 
 
 def selected_paths(args):
+    from almanak.strategy import reject_symlink_components
+
     directory = getattr(args, "directory", None) or Path(".")
     config = getattr(args, "config", None) or directory / "config.yaml"
     strategy = getattr(args, "strategy", None) or directory / "strategy.py"
@@ -42,8 +44,8 @@ def selected_paths(args):
         raise ValueError(
             "author configuration must be YAML; runtime artifacts use service commands"
         )
-    if strategy.is_symlink():
-        raise ValueError(f"author source must not be a symbolic link: {strategy.name}")
+    reject_symlink_components(strategy, root=directory)
+    reject_symlink_components(strategy, root=config.parent)
     args.config, args.strategy = config.resolve(), strategy.resolve()
     return args.config, args.strategy
 
