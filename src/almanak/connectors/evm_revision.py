@@ -62,6 +62,16 @@ def matching_revision(raw, candidates):
     raise last
 
 
+def code_summary(raw):
+    if not isinstance(raw, str) or not raw.startswith("0x"):
+        return {}
+    try:
+        code = bytes.fromhex(raw[2:])
+    except ValueError:
+        return {}
+    return {"code_length": len(code), "code_hash": "0x" + keccak(code).hex()}
+
+
 def read_matching_code(reader, address, block, candidates):
     if block.chain != reader.chain or block != reader._pinned:
         roles = "/".join(name for name, _ in candidates)
@@ -71,7 +81,18 @@ def read_matching_code(reader, address, block, candidates):
             f"checked at {describe(block)}, reader pinned {describe(reader._pinned)}",
         )
     raw = reader._rpc("eth_getCode", [address, {"blockHash": block.hash, "requireCanonical": True}])
-    name, values = matching_revision(raw, candidates)
+    try:
+        name, values = matching_revision(raw, candidates)
+    except DataError as error:
+        if error.kind != "revision":
+            raise
+        details = {
+            **(error.details or {}),
+            "address": address,
+            "revisions": [role for role, _ in candidates],
+            **code_summary(raw),
+        }
+        raise DataError(error.kind, str(error), code=error.code, details=details) from error
     identity = ContractIdentity(
         address=address, code_hash="0x" + keccak(bytes.fromhex(raw[2:])).hex()
     )
