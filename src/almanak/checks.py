@@ -42,8 +42,6 @@ def selected_paths(args):
         raise ValueError(
             "author configuration must be YAML; runtime artifacts use service commands"
         )
-    if strategy.is_symlink():
-        raise ValueError(f"author source must not be a symbolic link: {strategy.name}")
     args.config, args.strategy = config.resolve(), strategy.resolve()
     return args.config, args.strategy
 
