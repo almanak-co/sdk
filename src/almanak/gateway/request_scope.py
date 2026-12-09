@@ -4,6 +4,7 @@ Nothing here is authority. A memoized check is reused only inside the request th
 so every privileged request still performs it once; timings only reach the operator log.
 """
 
+import os
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -12,18 +13,49 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
-# Seconds after a gateway request starts past which no provider read retry may wait. The
-# client times a request out after 60 s, and one more provider attempt can take its 15 s
-# timeout, so a request that meets a brownout answers with a transient refusal in time
-# for the coordinator to hold instead of losing the answer.
-READ_DEADLINE_SECONDS = 40.0
+# Default client HTTP timeout and gateway read deadline. Operators on high-latency
+# links may raise `ALMANAK_GATEWAY_TIMEOUT_SECONDS` (10 to 600 s); the gateway's read
+# deadline scales 20 s below it so transient read retries still answer before the client
+# times out.
+DEFAULT_GATEWAY_TIMEOUT_SECONDS = 60.0
+MIN_GATEWAY_TIMEOUT_SECONDS = 10.0
+MAX_GATEWAY_TIMEOUT_SECONDS = 600.0
+READ_DEADLINE_MARGIN_SECONDS = 20.0
+READ_DEADLINE_SECONDS = DEFAULT_GATEWAY_TIMEOUT_SECONDS - READ_DEADLINE_MARGIN_SECONDS
+GATEWAY_TIMEOUT_ENV = "ALMANAK_GATEWAY_TIMEOUT_SECONDS"
+
+
+def gateway_timeout_seconds() -> float:
+    """Operator-configured gateway request timeout in seconds, or the 60 s default."""
+    raw = os.environ.get(GATEWAY_TIMEOUT_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_GATEWAY_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{GATEWAY_TIMEOUT_ENV} must be a number in seconds") from None
+    if not MIN_GATEWAY_TIMEOUT_SECONDS <= value <= MAX_GATEWAY_TIMEOUT_SECONDS:
+        raise ValueError(
+            f"{GATEWAY_TIMEOUT_ENV} must be between {MIN_GATEWAY_TIMEOUT_SECONDS:g} "
+            f"and {MAX_GATEWAY_TIMEOUT_SECONDS:g} seconds"
+        )
+    return value
+
+
+def read_deadline_seconds() -> float:
+    """Seconds a gateway request may spend retrying provider reads before answering."""
+    if not os.environ.get(GATEWAY_TIMEOUT_ENV, "").strip():
+        return READ_DEADLINE_SECONDS
+    return max(
+        MIN_GATEWAY_TIMEOUT_SECONDS, gateway_timeout_seconds() - READ_DEADLINE_MARGIN_SECONDS
+    )
 
 
 @dataclass
 class RequestScope:
     rpc: Counter = field(default_factory=Counter)
     # Monotonic time after which provider read retries stop for this request.
-    read_deadline: float = field(default_factory=lambda: time.monotonic() + READ_DEADLINE_SECONDS)
+    read_deadline: float = field(default_factory=lambda: time.monotonic() + read_deadline_seconds())
     # Accumulated wall seconds by activity, such as provider reads or the journal lock.
     seconds: dict[str, float] = field(default_factory=dict)
     memo: dict = field(default_factory=dict)
@@ -92,3 +124,9 @@ def once(key: Any, check: Callable[[], Any]) -> Any:
     if key not in scope.memo:
         scope.memo[key] = check()
     return scope.memo[key]
+
+
+def memoized(key: Any) -> Any:
+    """Return a value already memoized in the current request scope, or None."""
+    scope = _scope.get()
+    return None if scope is None else scope.memo.get(key)

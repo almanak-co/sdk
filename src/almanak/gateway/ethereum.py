@@ -1,3 +1,4 @@
+import threading
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -106,6 +107,11 @@ EXECUTION_RETRY_BUDGET = 8.0
 # Longer than the execution budget, so a first attempt that times out has spent it; see
 # `resend_bounds` for the one re-send it still gets.
 PROVIDER_TIMEOUT = 15.0
+# Upper bound on one JSON-RPC HTTP response body to prevent memory exhaustion.
+MAX_RPC_RESPONSE_BYTES = 32 * 1024 * 1024
+# Default chunk size and concurrency for `EthereumReader.batch_many`.
+DEFAULT_BATCH_SIZE = 50
+DEFAULT_BATCH_IN_FLIGHT = 4
 
 
 def request_limit(limit: float) -> float:
@@ -284,9 +290,11 @@ def member_code(payload: dict) -> int | None:
 
 def refusal_code(response: httpx.Response) -> int | None:
     """The JSON-RPC error code of a non-200 answer, such as Alchemy's HTTP 400 refusals."""
+    if len(response.content) > MAX_RPC_RESPONSE_BYTES:
+        return None
     try:
         payload = response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return member_code(payload) if isinstance(payload, dict) else None
 
@@ -411,8 +419,11 @@ def http_refusal(label: str, response: httpx.Response, code: int | None) -> str:
     if label not in SUBMISSIONS:
         return f"{label}: HTTP {response.status_code}"
     try:
-        payload = response.json()
-    except ValueError:
+        if len(response.content) > MAX_RPC_RESPONSE_BYTES:
+            payload = None
+        else:
+            payload = response.json()
+    except (ValueError, RecursionError):
         payload = None
     error = payload.get("error") if isinstance(payload, dict) else None
     reason = known_reason(error, reasons_for(label))
@@ -470,7 +481,11 @@ class EthereumReader:
         self._local_transport = local_transport
         self._retry_budget = retry_budget
         self._endpoint = endpoint
-        self._client = client if client is not None else httpx.Client(timeout=PROVIDER_TIMEOUT)
+        self._client = (
+            client
+            if client is not None
+            else httpx.Client(timeout=PROVIDER_TIMEOUT, trust_env=not local_transport)
+        )
         self._owns_client = client is None
         self._ids = count(1)
         self._rpc_count: ContextVar[int] = ContextVar("ethereum_rpc_count", default=0)
@@ -492,6 +507,7 @@ class EthereumReader:
         )
         # Headers by hash (number, timestamp, parent hash) and the blocks whose context
         # the provider already proved; both hold canonical facts, so contexts may share them.
+        self._cache_lock = threading.Lock()
         self._headers: OrderedDict[str, tuple[int, int, str]] = OrderedDict()
         self._proved: OrderedDict[str, None] = OrderedDict()
 
@@ -553,7 +569,8 @@ class EthereumReader:
         return pinned
 
     def _header(self, block_hash: str) -> tuple[int, int, str]:
-        header = self._headers.get(block_hash)
+        with self._cache_lock:
+            header = self._headers.get(block_hash)
         if header is not None:
             return header
         data = self._send("eth_getBlockByHash", [block_hash, False], allow_none=True)
@@ -566,15 +583,19 @@ class EthereumReader:
             header = (int(data["number"], 16), int(data["timestamp"], 16), data["parentHash"])
             if block_hash is not None and data["hash"] != block_hash:
                 raise ValueError("header hash differs")
-            remember(self._headers, data["hash"], header)
+            with self._cache_lock:
+                remember(self._headers, data["hash"], header)
         except (KeyError, TypeError, ValueError):
             raise DataError("malformed", "block header is incomplete or invalid") from None
         return header
 
     def _prove(self, block_hash: str) -> int:
         number, timestamp, parent = self._header(block_hash)
-        if not self._verify_context or block_hash in self._proved:
+        if not self._verify_context:
             return number
+        with self._cache_lock:
+            if block_hash in self._proved:
+                return number
         selector = (
             hex(number)
             if self._pin_by_number
@@ -599,7 +620,8 @@ class EthereumReader:
                 f"{seen[0]} (timestamp {seen[1]}); it does not serve the pinned block's state",
                 details={"pinned": [number, timestamp, parent], "executed": list(seen)},
             )
-        remember(self._proved, block_hash, None)
+        with self._cache_lock:
+            remember(self._proved, block_hash, None)
         return number
 
     def _send(self, method: str, params: list[Any], *, allow_none: bool = False) -> Any:
@@ -663,8 +685,12 @@ class EthereumReader:
         if response.status_code != 200:
             code = refusal_code(response)
             raise DataError("http", http_refusal(label, response, code), code=code)
+        if len(response.content) > MAX_RPC_RESPONSE_BYTES:
+            raise DataError("malformed", f"{label}: response exceeds size limit")
         try:
             return response.json()
+        except RecursionError:
+            raise DataError("malformed", f"{label}: response JSON exceeds nesting limit") from None
         except ValueError:
             raise UnreadableAnswer("malformed", f"{label}: response is not JSON") from None
 
@@ -674,6 +700,7 @@ class EthereumReader:
         in_flight: int,
         *,
         tolerant: bool = False,
+        allow_none: bool = False,
     ) -> Iterator[list[Any]]:
         """Yield each JSON-RPC batch's results in order, with at most `in_flight` outstanding.
 
@@ -700,7 +727,7 @@ class EthereumReader:
                     }
                     for m, p in calls
                 ]
-                return pool.submit(self._send_batch, body, tolerant, timeout)
+                return pool.submit(self._send_batch, body, tolerant, timeout, allow_none)
 
             def settle(calls, future):
                 results: list[Any] = [None] * len(calls)
@@ -735,7 +762,11 @@ class EthereumReader:
                 yield settle(*pending.popleft())
 
     def _send_batch(
-        self, body: list[dict], tolerant: bool = False, timeout: float | None = None
+        self,
+        body: list[dict],
+        tolerant: bool = False,
+        timeout: float | None = None,
+        allow_none: bool = False,
     ) -> list[Any]:
         payload = self._post("batch", body, timeout)
         if isinstance(payload, dict) and "error" in payload:
@@ -762,7 +793,7 @@ class EthereumReader:
                 pending.append(index)
                 continue
             try:
-                results.append(member_result(request["method"], row))
+                results.append(member_result(request["method"], row, allow_none=allow_none))
             except DataError:
                 if not tolerant:
                     raise
@@ -777,6 +808,30 @@ class EthereumReader:
         if not calls:
             return []
         return next(self._rpc_batches([calls], 1))
+
+    def batch_many(
+        self,
+        calls: Sequence[tuple[str, list[Any]]],
+        *,
+        chunk_size: int = DEFAULT_BATCH_SIZE,
+        in_flight: int = DEFAULT_BATCH_IN_FLIGHT,
+        tolerant: bool = False,
+        allow_none: bool = False,
+    ) -> list[Any]:
+        """Send `calls` in bounded concurrent JSON-RPC batches; results keep call order."""
+        if not calls:
+            return []
+        maximum = self.provider_limit.maximum
+        size = chunk_size if maximum is None else max(1, min(chunk_size, maximum))
+        chunks = [calls[offset : offset + size] for offset in range(0, len(calls), size)]
+        workers = max(1, min(in_flight, len(chunks)))
+        return [
+            item
+            for chunk in self._rpc_batches(
+                chunks, workers, tolerant=tolerant, allow_none=allow_none
+            )
+            for item in chunk
+        ]
 
     def admit_provider_calls(self, units: int = 1) -> None:
         # Anvil premium reads are charged once at the fork proxy upstream hop.

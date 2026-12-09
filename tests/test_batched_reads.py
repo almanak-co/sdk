@@ -829,4 +829,211 @@ def test_an_empty_batch_sends_nothing(connect):
     """JSON-RPC 2.0 refuses an empty batch, so no calls answer with no results."""
     authority, transport = connect(FakeChain(START))
     assert authority.reader.batch([]) == []
+    assert authority.reader.batch_many([]) == []
     assert not transport.methods and transport.sizes == []
+
+
+def test_batch_many_splits_concurrently_and_supports_allow_none(connect):
+    from almanak.gateway.request_scope import request_scope
+
+    chain = FakeChain(START + 40)
+    authority, transport = connect(chain)
+    calls = [("eth_getBlockByNumber", [hex(START + i), False]) for i in range(25)]
+    calls.append(("eth_getBlockByNumber", [hex(START + 999), False]))
+    with request_scope() as scope:
+        results = authority.reader.batch_many(calls, chunk_size=10, in_flight=3, allow_none=True)
+    assert len(results) == 26
+    assert results[:25] == [chain.headers[START + i] for i in range(25)]
+    assert results[25] is None
+    assert transport.sizes == [10, 10, 6]
+    assert scope.round_trips == 3
+    assert scope.rpc["eth_getBlockByNumber"] == 26
+
+
+def test_ethereum_reader_local_transport_disables_env_proxies_and_bounds_json(monkeypatch):
+    local = EthereumReader(MAINNET, "http://127.0.0.1:8545", local_transport=True)
+    try:
+        assert local._client._trust_env is False
+    finally:
+        local.__exit__()
+
+    def deep_json(self):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    deep_client = httpx.Client(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=b"{}"))
+    )
+    try:
+        reader = EthereumReader(MAINNET, "https://fixture.invalid", client=deep_client)
+        monkeypatch.setattr(httpx.Response, "json", deep_json)
+        with pytest.raises(DataError, match="nesting limit") as refused:
+            reader._rpc("eth_chainId", [])
+        assert refused.value.kind == "malformed"
+    finally:
+        monkeypatch.undo()
+        deep_client.close()
+
+    monkeypatch.setattr(ethereum, "MAX_RPC_RESPONSE_BYTES", 32)
+    big_client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                200, json={"jsonrpc": "2.0", "id": 1, "result": "0x" + "1" * 64}
+            )
+        )
+    )
+    try:
+        reader = EthereumReader(MAINNET, "https://fixture.invalid", client=big_client)
+        with pytest.raises(DataError, match="size limit") as refused:
+            reader._rpc("eth_chainId", [])
+        assert refused.value.kind == "malformed"
+    finally:
+        big_client.close()
+
+
+def test_audit_outcomes_batches_receipts_and_deduplicated_headers():
+    from almanak.gateway.execution import audit_outcomes_batched
+    from almanak.gateway.request_scope import request_scope
+    from almanak.models import Block
+
+    chain = FakeChain(START + 10)
+    round_trips = 0
+
+    def respond(request):
+        nonlocal round_trips
+        round_trips += 1
+        body = json.loads(request.content)
+        items = body if isinstance(body, list) else [body]
+        rows = []
+        for item in items:
+            method, params = item["method"], item["params"]
+            if method == "eth_chainId":
+                result = "0x1"
+            elif method == "eth_getTransactionReceipt":
+                number = int(params[0][-2:], 16)
+                result = {
+                    "transactionHash": params[0],
+                    "blockHash": chain.headers[START + number]["hash"],
+                }
+            elif method == "eth_getBlockByNumber":
+                result = chain.headers[int(params[0], 16)]
+            else:
+                raise AssertionError((method, params))
+            rows.append({"jsonrpc": "2.0", "id": item["id"], "result": result})
+        return httpx.Response(200, json=rows if isinstance(body, list) else rows[0])
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    try:
+        reader = EthereumReader(MAINNET, "https://fixture.invalid", client=client)
+
+        # Two outcomes share the same block; 10 outcomes total.
+        outcomes = tuple(
+            SimpleNamespace(
+                tx_hash="0x" + "ab" * 31 + f"{(i // 2):02x}",
+                operation=SimpleNamespace(
+                    target=SimpleNamespace(fund=SimpleNamespace(chain=MAINNET))
+                ),
+                after=SimpleNamespace(
+                    block=Block(
+                        chain=MAINNET,
+                        number=START + (i // 2),
+                        hash=chain.headers[START + (i // 2)]["hash"],
+                        timestamp=START + (i // 2),
+                    )
+                ),
+            )
+            for i in range(10)
+        )
+        with request_scope() as scope:
+            # Verify chain once, then 10 receipts + 5 unique headers go in 1 batched round trip.
+            audit_outcomes_batched(reader, list(outcomes))
+        assert scope.round_trips == 2
+        assert scope.rpc["eth_getTransactionReceipt"] == 10
+        assert scope.rpc["eth_getBlockByNumber"] == 5
+
+        # A missing receipt or altered block hash still raises reorganization.
+        bad_block = outcomes[0].after.block.model_copy(update={"hash": "0x" + "ff" * 32})
+        bad_outcome = SimpleNamespace(
+            tx_hash=outcomes[0].tx_hash,
+            operation=outcomes[0].operation,
+            after=SimpleNamespace(block=bad_block),
+        )
+        with pytest.raises(DataError, match="absent from this chain history"):
+            audit_outcomes_batched(reader, [bad_outcome, outcomes[1]])
+    finally:
+        client.close()
+
+
+def test_payer_balance_reuses_memoized_current_snapshot_and_batches_nonce_counts():
+    from almanak.gateway.execution import EvmGateway, submitter_counts
+    from almanak.gateway.request_scope import once, request_scope
+
+    calls = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if isinstance(body, list):
+            return httpx.Response(
+                200,
+                json=[{"jsonrpc": "2.0", "id": m["id"], "result": "0x7"} for m in body],
+            )
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": "0x1"})
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    try:
+        reader = EthereumReader(MAINNET, "https://fixture.invalid", client=client)
+        backend = object.__new__(EvmGateway)
+        backend.reader = reader
+        observed = []
+        backend.observe = lambda state: observed.append(state) or ()
+        backend.own_observer = lambda pending: None
+        pending = SimpleNamespace(tx_hash="0x" + "12" * 32)
+        with request_scope():
+            once(
+                ("submission", MAINNET, pending.tx_hash, "current"),
+                lambda: SimpleNamespace(native_balance=42),
+            )
+            assert backend.payer_balance(SimpleNamespace(pending=pending)) == 42
+        assert observed == []
+
+        assert submitter_counts(reader, "0x" + "ab" * 20) == [7, 7]
+        assert isinstance(calls[-1], list) and len(calls[-1]) == 2
+    finally:
+        client.close()
+
+
+def test_gateway_timeout_and_read_deadline_scale_with_operator_env(tmp_path, monkeypatch):
+    from almanak.gateway.client import GatewayClient
+    from almanak.gateway.request_scope import (
+        GATEWAY_TIMEOUT_ENV,
+        gateway_timeout_seconds,
+        read_deadline_seconds,
+    )
+
+    token = tmp_path / "gateway-auth.token"
+    token.write_text("a" * 64)
+    token.chmod(0o600)
+
+    monkeypatch.delenv(GATEWAY_TIMEOUT_ENV, raising=False)
+    assert gateway_timeout_seconds() == 60.0
+    assert read_deadline_seconds() == 40.0
+
+    monkeypatch.setenv(GATEWAY_TIMEOUT_ENV, "120")
+    assert gateway_timeout_seconds() == 120.0
+    assert read_deadline_seconds() == 100.0
+    client = GatewayClient("http://127.0.0.1:9999", token)
+    try:
+        assert client.http.timeout.read == 120.0
+    finally:
+        client.close()
+
+    explicit = GatewayClient("http://127.0.0.1:9999", token, timeout=90.0)
+    try:
+        assert explicit.http.timeout.read == 90.0
+    finally:
+        explicit.close()
+
+    for bad in ("not-a-number", "5", "999"):
+        monkeypatch.setenv(GATEWAY_TIMEOUT_ENV, bad)
+        with pytest.raises(ValueError, match=GATEWAY_TIMEOUT_ENV):
+            gateway_timeout_seconds()

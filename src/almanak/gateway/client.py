@@ -16,6 +16,7 @@ from almanak.connectors.composition import (
 )
 from almanak.gateway.auth import loopback_endpoint, read_token
 from almanak.gateway.ethereum import DataError
+from almanak.gateway.request_scope import gateway_timeout_seconds
 from almanak.models import Model
 from almanak.state import lease_extended, mark_lease
 from almanak.strategy import StrategyDefinition
@@ -112,10 +113,11 @@ class Fenced:
 
 
 class GatewayClient:
-    def __init__(self, endpoint: str, token_file: Path):
+    def __init__(self, endpoint: str, token_file: Path, *, timeout: float | None = None):
         self.endpoint = loopback_endpoint(endpoint)
         self.token = read_token(token_file)
-        self.http = httpx.Client(timeout=60, trust_env=False)
+        effective_timeout = gateway_timeout_seconds() if timeout is None else timeout
+        self.http = httpx.Client(timeout=effective_timeout, trust_env=False)
         self.coordinator: str | None = None
         self.deployment_id: str | None = None
         self.stopped = threading.Event()
