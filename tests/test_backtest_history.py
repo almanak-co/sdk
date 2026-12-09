@@ -434,3 +434,29 @@ def test_capture_wal_keeps_full_durability_and_concurrent_response_identity(tmp_
     restored = Capture(capture.path)
     assert restored.get(request) == results[0]
     restored.close()
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://rpc.example.invalid",
+        "http://example.invalid:8545",
+        "http://localhost:8545",
+        "http://127.0.0.1",
+        "http://127.0.0.1:8545/rpc",
+    ],
+)
+def test_historical_reader_refuses_non_loopback_endpoints(endpoint):
+    with pytest.raises(ValueError, match="loopback"):
+        HistoricalReader(CHAIN, endpoint, "ab" * 32)
+
+
+def test_historical_reader_ignores_proxy_env_and_closes_its_client(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    reader = HistoricalReader(CHAIN, "http://127.0.0.1:8545", "ab" * 32)
+    try:
+        assert reader._client._trust_env is False
+        assert reader._owns_client is True
+    finally:
+        reader.__exit__()
+    assert reader._client.is_closed

@@ -289,3 +289,60 @@ def test_a_chain_the_vendor_lacks_keeps_its_reason_through_the_gateway(tmp_path,
         server.server_close()
     assert refused.value.kind == "unsupported"
     assert "no CoinGecko on-chain network is configured for eip155:31337" in str(refused.value)
+
+
+def test_gateway_lookups_ignores_proxy_environment(served, monkeypatch):
+    url, token, _ = served
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    request = LookupRequest(lookup=PoolSearch(chain=BASE, query="WETH"))
+    with GatewayLookups(url, token) as lookups:
+        assert lookups.client._trust_env is False
+        assert lookups.fetch(request).result == {"data": [{"id": "pool"}]}
+
+
+def test_lookups_refuse_oversized_and_deeply_nested_json(env_file, monkeypatch):
+    from almanak.gateway import http_bounds
+
+    deep = "[" * 10_000 + "]" * 10_000
+    with pytest.raises(DataError) as nested:
+        document(respond(200, text=deep))
+    assert nested.value.kind == "malformed"
+
+    with GatewayLookups("http://127.0.0.1:9", "tok") as gw:
+        gw.client = httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, text=deep))
+        )
+        with pytest.raises(DataError) as gw_nested:
+            gw.fetch(LookupRequest(lookup=PoolSearch(chain=BASE, query="WETH")))
+        assert gw_nested.value.kind == "gateway_unavailable"
+
+    class HugeStream(httpx.SyncByteStream):
+        def __init__(self):
+            self.yielded = 0
+
+        def __iter__(self):
+            for _ in range(100):
+                self.yielded += 1
+                yield b"a" * 4096
+
+    monkeypatch.setattr(http_bounds, "MAX_RESPONSE_BYTES", 8192)
+    monkeypatch.setattr(onchain_lookup, "MAX_RESPONSE_BYTES", 8192)
+    stream = HugeStream()
+    with OnchainLookups(env_file) as lookups:
+        lookups.client = httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=stream))
+        )
+        with pytest.raises(DataError) as large:
+            lookups.fetch(LookupRequest(lookup=TokenPools(chain=BASE, token=WETH)))
+    assert large.value.kind == "malformed"
+    assert stream.yielded < 10
+
+    gw_stream = HugeStream()
+    with GatewayLookups("http://127.0.0.1:9", "tok") as gw:
+        gw.client = httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=gw_stream))
+        )
+        with pytest.raises(DataError) as gw_large:
+            gw.fetch(LookupRequest(lookup=PoolSearch(chain=BASE, query="WETH")))
+        assert gw_large.value.kind == "malformed"
+    assert gw_stream.yielded < 10

@@ -23,6 +23,7 @@ from pydantic import Field, JsonValue
 from almanak.caip import ChainId
 from almanak.gateway.auth import loopback_endpoint
 from almanak.gateway.ethereum import DataError
+from almanak.gateway.http_bounds import MAX_RESPONSE_BYTES, ResponseTooLarge, read_json
 from almanak.gateway.morpho_lookup import MorphoApi, MorphoMarkets
 from almanak.gateway.rate_limits import ProviderLimit
 from almanak.models import Address, Model
@@ -122,8 +123,12 @@ def document(response: httpx.Response) -> JsonValue:
     if response.status_code != 200:
         raise DataError("unavailable", f"coingecko_onchain: HTTP {response.status_code}")
     try:
-        body = response.json()
-    except ValueError:
+        body = read_json(response)
+    except ResponseTooLarge:
+        raise DataError(
+            "malformed", f"coingecko_onchain: response exceeds {MAX_RESPONSE_BYTES} bytes"
+        ) from None
+    except (ValueError, RecursionError):
         raise DataError("malformed", "coingecko_onchain: response is not JSON") from None
     if not isinstance(body, dict) or not isinstance(body.get("data"), list):
         raise DataError("malformed", "coingecko_onchain: response has no data rows")
@@ -145,10 +150,13 @@ class OnchainLookups:
         path, params = endpoint(request.lookup)
         self.limit.admit()
         try:
-            response = self.client.get(API + path, params=params, headers=self.headers)
+            with self.client.stream(
+                "GET", API + path, params=params, headers=self.headers
+            ) as response:
+                result = document(response)
         except httpx.HTTPError:
             raise DataError("unavailable", "coingecko_onchain: request failed") from None
-        return LookupResult(request=request, result=document(response))
+        return LookupResult(request=request, result=result)
 
     def close(self) -> None:
         self.client.close()
@@ -223,24 +231,30 @@ class GatewayLookups:
     def __init__(self, endpoint_url: str, token: str):
         self.endpoint = loopback_endpoint(endpoint_url)
         self.token = token
-        self.client = httpx.Client(timeout=httpx.Timeout(15.0, read=60.0))
+        self.client = httpx.Client(timeout=httpx.Timeout(15.0, read=60.0), trust_env=False)
 
     def fetch(self, request: LookupRequest) -> LookupResult:
         try:
-            response = self.client.post(
+            with self.client.stream(
+                "POST",
                 self.endpoint + "/lookup",
                 content=request.model_dump_json(),
                 headers={
                     "Authorization": "Bearer " + self.token,
                     "Content-Type": "application/json",
                 },
-            )
-            payload = response.json()
-        except (httpx.HTTPError, ValueError):
+            ) as response:
+                status = response.status_code
+                payload = read_json(response)
+        except ResponseTooLarge:
+            raise DataError(
+                "malformed", f"lookup: gateway response exceeds {MAX_RESPONSE_BYTES} bytes"
+            ) from None
+        except (httpx.HTTPError, ValueError, RecursionError):
             raise DataError("gateway_unavailable", "lookup: read gateway request failed") from None
         if not isinstance(payload, dict):
             raise DataError("malformed", "lookup: invalid gateway response")
-        if response.status_code != 200:
+        if status != 200:
             kind = payload.get("error", "gateway_error")
             raise DataError(str(kind), str(payload.get("message", "lookup: gateway refused")))
         return answered(request, payload.get("result"))
@@ -259,7 +273,7 @@ def answered(request: LookupRequest, result: object) -> LookupResult:
     """The gateway's answer, refused unless it names the lookup that was sent."""
     try:
         observed = LookupResult.model_validate_json(json.dumps(result))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         raise DataError("malformed", "lookup: invalid gateway response") from None
     if observed.request != request:
         raise DataError("source_mismatch", "lookup: gateway answered a different lookup")

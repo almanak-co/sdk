@@ -19,6 +19,7 @@ from pydantic import Field, JsonValue, field_validator
 
 from almanak.caip import ChainId
 from almanak.gateway.ethereum import DataError
+from almanak.gateway.http_bounds import MAX_RESPONSE_BYTES, ResponseTooLarge, read_json
 from almanak.gateway.rate_limits import ProviderLimit
 from almanak.models import Address, Model
 
@@ -109,6 +110,17 @@ def variables(lookup: MorphoMarkets) -> dict:
     }
 
 
+def decode_body(response: httpx.Response) -> object:
+    try:
+        return read_json(response)
+    except ResponseTooLarge:
+        raise DataError(
+            "malformed", f"morpho_api: response exceeds {MAX_RESPONSE_BYTES} bytes"
+        ) from None
+    except (ValueError, RecursionError):
+        raise DataError("malformed", "morpho_api: response is not JSON") from None
+
+
 def document(response: httpx.Response) -> JsonValue:
     """The API's market page, or the category of its refusal."""
     if response.status_code == 429:
@@ -118,10 +130,7 @@ def document(response: httpx.Response) -> JsonValue:
         reason = rejected(response) if response.status_code == 400 else None
         refused = "" if reason is None else f", the API refused the market query: {reason}"
         raise DataError("unavailable", f"morpho_api: HTTP {response.status_code}{refused}")
-    try:
-        body = response.json()
-    except ValueError:
-        raise DataError("malformed", "morpho_api: response is not JSON") from None
+    body = decode_body(response)
     if not isinstance(body, dict):
         raise DataError("unavailable", "morpho_api: the API refused the market query")
     if body.get("errors"):
@@ -137,8 +146,8 @@ def document(response: httpx.Response) -> JsonValue:
 
 def rejected(response: httpx.Response) -> str | None:
     try:
-        body = response.json()
-    except ValueError:
+        body = read_json(response)
+    except (ResponseTooLarge, ValueError, RecursionError):
         return None
     errors = body.get("errors") if isinstance(body, dict) else None
     return refusal_reason(errors) if errors else None
@@ -160,14 +169,15 @@ class MorphoApi:
     def fetch(self, lookup: MorphoMarkets) -> JsonValue:
         self.limit.admit()
         try:
-            response = self.client.post(
+            with self.client.stream(
+                "POST",
                 API,
                 json={"query": QUERY, "variables": variables(lookup)},
                 headers={"Accept": "application/json"},
-            )
+            ) as response:
+                return document(response)
         except httpx.HTTPError:
             raise DataError("unavailable", "morpho_api: request failed") from None
-        return document(response)
 
     def close(self) -> None:
         self.client.close()

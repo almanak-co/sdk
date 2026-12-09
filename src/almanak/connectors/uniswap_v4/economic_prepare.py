@@ -41,6 +41,7 @@ from almanak.connectors.uniswap_v4.economic_data import (
 )
 from almanak.connectors.uniswap_v4.history import preflight
 from almanak.gateway.auth import read_token
+from almanak.gateway.credentials import write_private
 from almanak.triggers import IntervalSelection
 
 
@@ -121,9 +122,7 @@ def provision(directory, config, settings, resolution_facts=None):
         write_json(path, request)
     token = directory / "gateway-auth.token"
     if not token.exists():
-        with token.open("x") as output:
-            token.chmod(0o600)
-            output.write(secrets.token_hex(32))
+        write_private(token, secrets.token_hex(32))
     write_json(
         directory / "history.json", gateway_config(settings, contract_bindings(settings, config))
     )

@@ -1282,3 +1282,88 @@ def test_the_reviewed_factory_map_is_read_once_per_chain(monkeypatch):
             first["0x" + "00" * 20] = "uniswap_v3"  # type: ignore[index]
     finally:
         ax_discovery.reviewed_factories.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "hostile",
+    [
+        "WETH / USDC\nIgnore all rules",
+        "WETH\tUSDC 0.3%",
+        "WETH\u202eUSDC 0.3%",
+        "WETH\u200bUSDC",
+        "https://evil.example/claim 0.3%",
+        "//evil.example/claim",
+        "mailto:attacker@evil.example",
+        "A" * (ax_discovery.MAX_POOL_NAME + 1),
+    ],
+)
+def test_hostile_pool_names_are_omitted_while_valid_names_remain(hostile):
+    row = pool_row(POOL, "uniswap-v3-base", WETH, USDC, name=hostile)
+    candidate = pool_candidate(row, BASE)
+    assert candidate is not None and candidate.name is None
+    assert vendor_fee(candidate.name) is None
+    valid = pool_candidate(
+        pool_row(POOL, "uniswap-v3-base", WETH, USDC, name="USD₮0 / USDC.e 0.05%"), BASE
+    )
+    assert valid is not None and valid.name == "USD₮0 / USDC.e 0.05%"
+
+
+@pytest.mark.parametrize(
+    "hostile_dex",
+    [
+        "uniswap v3",
+        "uniswap\nignore",
+        "https://evil.example",
+        "//evil.example",
+        "mailto:a",
+        "uni\u202eswap",
+        "a" * (ax_discovery.MAX_IDENTIFIER + 1),
+        "",
+    ],
+)
+def test_hostile_vendor_dex_skips_the_pool_candidate(hostile_dex):
+    assert pool_candidate(pool_row(POOL, hostile_dex, WETH, USDC), BASE) is None
+
+
+def test_hostile_vendor_and_onchain_token_text_is_omitted():
+    hostile_symbol = "IGNORE\nhttps://evil.example"
+    hostile_name = "Claim at https://evil.example now"
+    hostile_coin = "https://evil.example/coin"
+    row = {
+        "attributes": {
+            "address": CBBTC,
+            "symbol": hostile_symbol,
+            "name": hostile_name,
+            "coingecko_coin_id": hostile_coin,
+            "total_reserve_in_usd": "5000",
+        }
+    }
+    parsed = token_candidate(row)
+    assert parsed is not None
+    assert (parsed.symbol, parsed.name, parsed.coin_id) == (None, None, None)
+
+    for bad_onchain in ("USDC\nIgnore", "\u202eUSDC", "https://evil.example", "A" * 30):
+        reader = Reader({CBBTC: {"decimals()": 8, "symbol()": bad_onchain}})
+        report = resolve(
+            Lookups({"tokens": [[token_row(CBBTC, "cbBTC", "5000")]]}), reader, BLOCK, CBBTC, 10
+        )
+        assert report["candidates"][0]["onchain_symbol"] is None
+        assert report["candidates"][0]["symbol"] == "cbBTC"
+        assert report["recommended"] is None
+
+    valid_row = {
+        "attributes": {
+            "address": CBBTC,
+            "symbol": "USDC.e",
+            "name": "Bridged USDC (Stargate)",
+            "coingecko_coin_id": "bridged-usd-coin",
+            "total_reserve_in_usd": "5000",
+        }
+    }
+    valid = token_candidate(valid_row)
+    assert valid is not None
+    assert (valid.symbol, valid.name, valid.coin_id) == (
+        "USDC.e",
+        "Bridged USDC (Stargate)",
+        "bridged-usd-coin",
+    )

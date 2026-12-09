@@ -22,6 +22,7 @@ from almanak.connectors.composition import (
     historical_manifest_from_json,
 )
 from almanak.gateway.auth import read_token
+from almanak.gateway.credentials import write_private
 from almanak.gateway.ethereum import DataError
 from almanak.models import Model
 from almanak.runtime import strategy_capabilities, validate_strategy_config
@@ -114,9 +115,7 @@ def provision(directory, settings, config):
     sync_directory(directory.parent)
     token = directory / "gateway-auth.token"
     validate_key_path(token, readable_paths())
-    with token.open("x") as output:
-        os.chmod(token, 0o600)
-        output.write(secrets.token_hex(32))
+    write_private(token, secrets.token_hex(32))
     write_json(
         directory / "history.json",
         gateway_authority(

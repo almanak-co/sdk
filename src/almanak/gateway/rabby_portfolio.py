@@ -15,7 +15,6 @@ it; it is not read. A refusal, a throttle and an answer of another shape are eac
 reported as what they are, and nothing is substituted.
 """
 
-import json
 import time
 from decimal import Decimal
 from typing import Literal
@@ -24,6 +23,7 @@ import httpx
 
 from almanak.caip import ChainId
 from almanak.gateway.ethereum import DataError
+from almanak.gateway.http_bounds import MAX_RESPONSE_BYTES, ResponseTooLarge, read_json
 from almanak.models import address
 
 API = "https://api.rabby.io"
@@ -81,7 +81,11 @@ def answer(listing: Listing, response: httpx.Response) -> object:
         raise DataError("unavailable", f"{SOURCE}: {listing}: HTTP {response.status_code}")
     try:
         # Amounts and prices stay the decimals the vendor sent, never binary floats.
-        return json.loads(response.text, parse_float=Decimal)
+        return read_json(response, parse_float=Decimal)
+    except ResponseTooLarge:
+        raise DataError(
+            "malformed", f"{SOURCE}: {listing}: response exceeds {MAX_RESPONSE_BYTES} bytes"
+        ) from None
     except (ValueError, RecursionError):
         raise DataError("malformed", f"{SOURCE}: {listing}: response is not JSON") from None
 
@@ -107,10 +111,11 @@ class RabbyPortfolio:
             # Every token of the chain, so the report can count the ones it leaves out.
             params |= {"chain_id": chain, "is_all": "true"}
         try:
-            response = self.client.get(PATHS[listing], params=params)
+            with self.client.stream("GET", PATHS[listing], params=params) as response:
+                found = rows(listing, response)
         except httpx.HTTPError:
             raise DataError("unavailable", f"{SOURCE}: {listing}: request failed") from None
-        return rows(listing, response), self.clock()
+        return found, self.clock()
 
     def close(self) -> None:
         self.client.close()

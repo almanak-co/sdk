@@ -305,3 +305,33 @@ def test_the_retained_answer_survives_a_round_trip_byte_for_byte():
         json.loads(parsed.response), sort_keys=True, separators=(",", ":")
     )
     assert len(parsed.response.encode()) <= venue.MAX_ANSWER_BYTES
+
+
+def test_streaming_quote_stops_early_and_catches_deeply_nested_json(monkeypatch):
+    class HugeStream(httpx.SyncByteStream):
+        def __init__(self):
+            self.yielded = 0
+
+        def __iter__(self):
+            for _ in range(100):
+                self.yielded += 1
+                yield b"a" * 4096
+
+    for status, expected in ((200, "malformed"), (400, "quote_refused")):
+        stream = HugeStream()
+        with pytest.raises(DataError) as error:
+            fetch(client=client(lambda _, s=status, st=stream: httpx.Response(s, stream=st)))
+        assert error.value.kind == expected
+        assert stream.yielded < 15
+
+    def raise_recursion(*args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(venue.json, "loads", raise_recursion)
+    with pytest.raises(DataError) as nested_200:
+        fetch(client=client(lambda _: httpx.Response(200, text="{}")))
+    assert nested_200.value.kind == "malformed"
+    with pytest.raises(DataError) as nested_400:
+        fetch(client=client(lambda _: httpx.Response(400, text="{}")))
+    assert nested_400.value.kind == "quote_refused"
+    assert venue.too_low(httpx.Response(400, text="{}")) is False

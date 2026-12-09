@@ -244,3 +244,21 @@ def test_an_entry_that_is_not_a_market_is_skipped_and_the_others_still_resolve(
     record = m.resolve(parse_validated(build_parser(), ["markets", "--config", str(config)]))
     assert [entry["name"] for entry in record["markets"]] == ["pool"]
     assert list(record["skipped"]) == ["broken"]
+
+
+def test_resolve_refuses_anchors_duplicate_keys_deep_nesting_and_oversized_yaml(tmp_path):
+    import pytest
+
+    from almanak.configuration.yaml import ConfigurationError
+
+    deep = "a:\n" + "".join("  " * i + f"k{i}:\n" for i in range(1, 45)) + "  " * 45 + "x: 1\n"
+    for label, content in (
+        ("anchors", "base: &a\n  x: 1\ncopy: *a\n"),
+        ("duplicate", "markets:\n  a: 1\n  a: 2\n"),
+        ("deep", deep),
+        ("oversized", "markets:\n  pad: '" + "x" * (1024 * 1024 + 10) + "'\n"),
+    ):
+        cfg = tmp_path / f"{label}.yaml"
+        cfg.write_text(content, encoding="utf-8")
+        with pytest.raises(ConfigurationError):
+            m.resolve(SimpleNamespace(config=cfg, block="latest"))

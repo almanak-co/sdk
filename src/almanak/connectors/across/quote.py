@@ -18,6 +18,7 @@ from almanak.connectors.across.domain import Decimals, Target, Uint32, Uint256, 
 from almanak.gateway.environments import is_fork
 from almanak.gateway.ethereum import DataError
 from almanak.gateway.evm import chain_number
+from almanak.gateway.http_bounds import ResponseTooLarge, read_bounded
 from almanak.models import ZERO_ADDRESS, Address, Model
 
 API = "https://app.across.to/api/suggested-fees"
@@ -114,11 +115,15 @@ def answer(response: httpx.Response) -> dict:
         raise DataError(
             "quote_refused", f"{SOURCE}: the venue gave no quote ({response.status_code})"
         )
-    if len(response.content) > MAX_ANSWER_BYTES:
-        raise DataError("malformed", f"{SOURCE}: the quote exceeds {MAX_ANSWER_BYTES} bytes")
     try:
-        body = json.loads(response.content, parse_constant=non_finite)
-    except ValueError:
+        content = read_bounded(response, MAX_ANSWER_BYTES)
+    except ResponseTooLarge:
+        raise DataError(
+            "malformed", f"{SOURCE}: the quote exceeds {MAX_ANSWER_BYTES} bytes"
+        ) from None
+    try:
+        body = json.loads(content, parse_constant=non_finite)
+    except (ValueError, RecursionError):
         body = None
     if not isinstance(body, dict):
         raise DataError("malformed", f"{SOURCE}: the quote is not a JSON object")
@@ -130,11 +135,11 @@ def too_low(response: httpx.Response) -> bool:
 
     Only the code is read, from a bounded body; the venue's message is not repeated.
     """
-    if response.status_code != 400 or len(response.content) > MAX_ANSWER_BYTES:
+    if response.status_code != 400:
         return False
     try:
-        body = json.loads(response.content)
-    except ValueError:
+        body = json.loads(read_bounded(response, MAX_ANSWER_BYTES))
+    except (ResponseTooLarge, ValueError, RecursionError):
         return False
     return isinstance(body, dict) and body.get("code") == TOO_LOW_CODE
 
@@ -217,6 +222,17 @@ class Transport(Protocol):
     def get(self, target: Target, amount: int, block_timestamp: int) -> httpx.Response: ...
 
 
+def bounded_response(response: httpx.Response) -> httpx.Response:
+    """Read at most `MAX_ANSWER_BYTES` bytes from a streamed response."""
+    if response.status_code not in (200, 400):
+        return httpx.Response(response.status_code)
+    try:
+        content = read_bounded(response, MAX_ANSWER_BYTES)
+    except ResponseTooLarge:
+        content = b"x" * (MAX_ANSWER_BYTES + 1)
+    return httpx.Response(response.status_code, content=content)
+
+
 class HttpTransport:
     """The venue's own API over HTTPS. The pinned block plays no part in its request."""
 
@@ -230,7 +246,10 @@ class HttpTransport:
         key = self.api_key or os.environ.get(API_KEY_ENV) or None
         client = self.client or httpx.Client(timeout=TIMEOUT_SECONDS, trust_env=False)
         try:
-            return client.get(API, params=request(target, amount), headers=headers(key))
+            with client.stream(
+                "GET", API, params=request(target, amount), headers=headers(key)
+            ) as response:
+                return bounded_response(response)
         except httpx.HTTPError as error:
             # The exception text can carry the request, so only its type is reported.
             raise DataError(

@@ -284,3 +284,76 @@ loaded = sys.modules.keys() & {"almanak.backtest.gateway", "almanak.gateway.serv
 assert not loaded, loaded
 """
     subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
+
+
+def test_seccomp_denies_hardened_syscalls_and_fails_closed_on_missing_core():
+    expected_added = {
+        "unshare",
+        "setns",
+        "execve",
+        "execveat",
+        "mount",
+        "umount2",
+        "pivot_root",
+        "fsopen",
+        "fsmount",
+        "move_mount",
+        "open_tree",
+        "fspick",
+        "mount_setattr",
+        "kcmp",
+        "personality",
+        "chroot",
+        "syslog",
+        "init_module",
+        "finit_module",
+        "delete_module",
+        "kexec_load",
+        "kexec_file_load",
+        "reboot",
+        "swapon",
+        "swapoff",
+        "quotactl",
+        "acct",
+        "lookup_dcookie",
+    }
+    assert expected_added <= set(worker_policy.DENIED_SYSCALLS)
+
+    class FakeSeccomp:
+        def __init__(self, missing=()):
+            self.missing = set(missing)
+            self.rules = []
+
+        def seccomp_syscall_resolve_name(self, raw_name):
+            name = raw_name.decode()
+            if name in self.missing:
+                return -1
+            return abs(hash(name)) % 1000
+
+        def seccomp_rule_add(self, ctx, action, number, arg_count):
+            self.rules.append((action, number, arg_count))
+            return 0
+
+    for core in worker_policy.CORE_DENIED_SYSCALLS:
+        with pytest.raises(RuntimeError, match=f"could not resolve {core}"):
+            worker_policy.install_rules(FakeSeccomp(missing={core}), object())
+
+    optional = FakeSeccomp(missing={"lookup_dcookie"})
+    worker_policy.install_rules(optional, object())
+    assert len(optional.rules) == len(worker_policy.DENIED_SYSCALLS) - 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux seccomp enforcement")
+def test_seccomp_blocks_execve_inside_restricted_child():
+    probe = (
+        "import errno, os\n"
+        "from almanak.worker_policy import restrict_child\n"
+        "restrict_child()\n"
+        "try:\n"
+        "    os.execve('/bin/true', ['true'], {})\n"
+        "except OSError as error:\n"
+        "    assert error.errno == errno.EPERM, error\n"
+        "else:\n"
+        "    raise AssertionError('execve was not blocked')\n"
+    )
+    subprocess.run([sys.executable, "-c", probe], check=True, timeout=30)

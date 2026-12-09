@@ -19,6 +19,7 @@ from almanak.backtest.strategy_prices import (
     strategy_requirements,
 )
 from almanak.gateway.auth import read_token
+from almanak.gateway.credentials import write_private
 
 DIRECTORY = "prices"
 REVISION = "composed-strategy-prices-v1"
@@ -50,9 +51,7 @@ def prepare_prices(directory, policy_digest, settings, env_file):
         target.mkdir(exist_ok=True)
         path = target / "gateway-auth.token"
         if not path.exists():
-            with path.open("x") as output:
-                path.chmod(0o600)
-                output.write(secrets.token_hex(32))
+            write_private(path, secrets.token_hex(32))
         write_json(target / "history.json", gateway_config(settings, ()))
         with ExitStack() as stack:
             gateway = stack.enter_context(GatewayProcess(target, env_file))

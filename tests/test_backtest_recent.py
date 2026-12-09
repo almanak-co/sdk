@@ -205,3 +205,34 @@ def load_value(directory, document):
     path = directory / "backtest.recent.yaml"
     path.write_text(yaml.safe_dump(json.loads(json.dumps(document)), sort_keys=False))
     return load(path)
+
+
+def test_command_refuses_anchors_duplicate_keys_and_oversized_yaml(tmp_path):
+    from types import SimpleNamespace
+
+    from almanak.configuration.yaml import ConfigurationError
+
+    strategy = tmp_path / "strategy.py"
+    strategy.write_text("pass\n")
+    valid_bt = tmp_path / "backtest.yaml"
+    valid_bt.write_text("mode: economic\n")
+
+    for label, content in (
+        ("anchors", "base: &a\n  x: 1\ncopy: *a\n"),
+        ("duplicate", "markets:\n  a: 1\n  a: 2\n"),
+        ("oversized", "markets:\n  pad: '" + "x" * (1024 * 1024 + 10) + "'\n"),
+    ):
+        cfg = tmp_path / f"{label}.yaml"
+        cfg.write_text(content)
+        args = SimpleNamespace(
+            config=cfg,
+            strategy=strategy,
+            strategy_dir=None,
+            backtest_config=valid_bt,
+            env_file=tmp_path / ".env",
+            days=7,
+            end=None,
+            output=tmp_path / "out.yaml",
+        )
+        with pytest.raises(ConfigurationError):
+            recent.command(args)

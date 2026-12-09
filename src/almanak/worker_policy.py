@@ -84,6 +84,7 @@ def restrict_child():
     library.seccomp_init.argtypes = [ctypes.c_uint32]
     library.seccomp_init.restype = ctypes.c_void_p
     library.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+    library.seccomp_syscall_resolve_name.restype = ctypes.c_int
     library.seccomp_rule_add.argtypes = [
         ctypes.c_void_p,
         ctypes.c_uint32,
@@ -103,48 +104,95 @@ def restrict_child():
         library.seccomp_release(context)
 
 
-def install_rules(library, context):
-    denied = (
+CORE_DENIED_SYSCALLS = frozenset(
+    {
+        "clone",
         "fork",
         "vfork",
-        "clone",
-        "clone3",
-        "ptrace",
-        "process_vm_readv",
-        "process_vm_writev",
-        "kill",
-        "tkill",
-        "tgkill",
-        "rt_sigqueueinfo",
-        "rt_tgsigqueueinfo",
-        "pidfd_open",
-        "pidfd_getfd",
-        "pidfd_send_signal",
+        "unshare",
+        "setns",
+        "execve",
         "socket",
-        "socketpair",
-        "shmget",
-        "shmat",
-        "shmctl",
-        "shmdt",
-        "msgget",
-        "msgsnd",
-        "msgrcv",
-        "msgctl",
-        "semget",
-        "semop",
-        "semctl",
-        "semtimedop",
-        "ipc",
-        "mq_open",
-        "keyctl",
-        "add_key",
-        "request_key",
-        "io_uring_setup",
-        "bpf",
-        "perf_event_open",
-        "userfaultfd",
-    )
-    for name in denied:
+        "ptrace",
+    }
+)
+
+DENIED_SYSCALLS = (
+    "fork",
+    "vfork",
+    "clone",
+    "clone3",
+    "unshare",
+    "setns",
+    "execve",
+    "execveat",
+    "mount",
+    "umount2",
+    "pivot_root",
+    "fsopen",
+    "fsmount",
+    "move_mount",
+    "open_tree",
+    "fspick",
+    "mount_setattr",
+    "kcmp",
+    "personality",
+    "chroot",
+    "syslog",
+    "init_module",
+    "finit_module",
+    "delete_module",
+    "kexec_load",
+    "kexec_file_load",
+    "reboot",
+    "swapon",
+    "swapoff",
+    "quotactl",
+    "acct",
+    "lookup_dcookie",
+    "ptrace",
+    "process_vm_readv",
+    "process_vm_writev",
+    "kill",
+    "tkill",
+    "tgkill",
+    "rt_sigqueueinfo",
+    "rt_tgsigqueueinfo",
+    "pidfd_open",
+    "pidfd_getfd",
+    "pidfd_send_signal",
+    "socket",
+    "socketpair",
+    "shmget",
+    "shmat",
+    "shmctl",
+    "shmdt",
+    "msgget",
+    "msgsnd",
+    "msgrcv",
+    "msgctl",
+    "semget",
+    "semop",
+    "semctl",
+    "semtimedop",
+    "ipc",
+    "mq_open",
+    "keyctl",
+    "add_key",
+    "request_key",
+    "io_uring_setup",
+    "bpf",
+    "perf_event_open",
+    "userfaultfd",
+)
+
+
+def install_rules(library, context):
+    for name in DENIED_SYSCALLS:
         number = library.seccomp_syscall_resolve_name(name.encode())
-        if number >= 0 and library.seccomp_rule_add(context, 0x50000 | errno.EPERM, number, 0):
+        if number < 0:
+            if name in CORE_DENIED_SYSCALLS:
+                raise RuntimeError(f"child syscall isolation could not resolve {name}")
+            continue
+        if library.seccomp_rule_add(context, 0x50000 | errno.EPERM, number, 0):
             raise RuntimeError("child syscall isolation rule failed")

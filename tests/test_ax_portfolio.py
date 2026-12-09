@@ -571,3 +571,53 @@ def test_a_leg_is_named_by_its_key_without_the_suffix_and_never_by_nothing():
     for key in ("_token_list", f"{longest}a_token_list"):
         with pytest.raises(DataError, match="a position leg has no readable name"):
             one(Answers([], [lending(**{key: [leg()]})]))
+
+
+def test_rabby_client_stops_oversized_streams_and_catches_deep_json(monkeypatch):
+    from almanak.gateway import http_bounds, rabby_portfolio
+
+    deep = "[" * 10_000 + "]" * 10_000
+    with vendor(lambda _: httpx.Response(200, text=deep)) as source:
+        with pytest.raises(DataError) as nested:
+            source.fetch("tokens", ACCOUNT, "eth")
+    assert nested.value.kind == "malformed"
+
+    class HugeStream(httpx.SyncByteStream):
+        def __init__(self):
+            self.yielded = 0
+
+        def __iter__(self):
+            for _ in range(100):
+                self.yielded += 1
+                yield b"a" * 4096
+
+    monkeypatch.setattr(http_bounds, "MAX_RESPONSE_BYTES", 8192)
+    monkeypatch.setattr(rabby_portfolio, "MAX_RESPONSE_BYTES", 8192)
+    stream = HugeStream()
+    with vendor(lambda _: httpx.Response(200, stream=stream)) as source:
+        with pytest.raises(DataError) as large:
+            source.fetch("tokens", ACCOUNT, "eth")
+    assert large.value.kind == "malformed"
+    assert stream.yielded < 10
+
+
+def test_portfolio_bounds_chain_token_position_and_leg_row_counts(monkeypatch):
+    monkeypatch.setattr(ax_portfolio, "MAX_ROWS", 5)
+    # Too many chains (including unread chains).
+    with pytest.raises(DataError, match="chains: response exceeds 5 rows"):
+        one(Answers(chains={f"c{i}": 1 for i in range(6)}))
+    # Too many tokens across read chains.
+    many_tokens = [token(chain="eth") for _ in range(3)] + [token(chain="base") for _ in range(3)]
+    with pytest.raises(DataError, match="tokens: response exceeds 5 rows"):
+        one(Answers(many_tokens, chains={"eth": 1, "base": 1}))
+    # Too many protocols.
+    with pytest.raises(DataError, match="positions: response exceeds 5 rows"):
+        one(Answers([], [lending() for _ in range(6)]))
+    # Too many position items inside one protocol.
+    crowded = lending()
+    crowded["portfolio_item_list"] = crowded["portfolio_item_list"] * 6
+    with pytest.raises(DataError, match="positions: response exceeds 5 rows"):
+        one(Answers([], [crowded]))
+    # Too many leg rows inside one position.
+    with pytest.raises(DataError, match="positions: response exceeds 5 rows"):
+        one(Answers([], [lending(supply_token_list=[leg() for _ in range(6)])]))
