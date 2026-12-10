@@ -5,6 +5,7 @@ import hmac
 import json
 import threading
 import time
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -131,6 +132,39 @@ def ceiling_hold(root, offset):
         if event == "gas_ceiling_hold" and document.get("kind") in CEILING_FIELDS:
             return document
     return None
+
+
+def hold_age_seconds(hold: dict, now: datetime | None = None) -> int | None:
+    """Seconds the current fee-ceiling hold has lasted, from its UTC start or elapsed field."""
+    since = hold.get("since")
+    if isinstance(since, str):
+        try:
+            started = datetime.fromisoformat(since)
+        except ValueError:
+            started = None
+        if started is not None and started.tzinfo is not None:
+            current = datetime.now(UTC) if now is None else now
+            return max(0, round((current - started).total_seconds()))
+    elapsed = hold.get("elapsed_seconds")
+    if isinstance(elapsed, int) and not isinstance(elapsed, bool):
+        return max(0, elapsed)
+    return None
+
+
+def hold_summary(root, offset, *, now: datetime | None = None) -> dict | None:
+    """Machine-readable fee-ceiling hold state for a running coordinator, or None."""
+    hold = ceiling_hold(root, offset)
+    if hold is None:
+        return None
+    summary: dict[str, object] = {
+        "kind": hold["kind"],
+        "field": CEILING_FIELDS[hold["kind"]],
+        "since_seconds": hold_age_seconds(hold, now),
+    }
+    attempt = hold.get("attempt")
+    if isinstance(attempt, int) and not isinstance(attempt, bool):
+        summary["attempts"] = attempt
+    return summary
 
 
 def coordinator_hold(root, offset):
@@ -490,9 +524,16 @@ class Supervisor:
             "provisioning": self.setup_active,
             "coordinator": "running" if active else "stopped",
             "recorded": facts,
+            "hold": self.hold_info(active),
             "diagnostic": self.state.get("diagnostic") or self.hold(active),
             "next_commands": next_commands(self.root, self.state, facts),
         }
+
+    def hold_info(self, active):
+        # A hold is live state, never persisted: it can end on the coordinator's next tick.
+        if not active or self.state["stage"] != "running":
+            return None
+        return hold_summary(self.root, self.state.get("coordinator_log_offset"))
 
     def hold(self, active):
         # A hold is live state, never persisted: it can end on the coordinator's next tick.

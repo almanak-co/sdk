@@ -15,6 +15,7 @@ import httpx
 from pydantic import JsonValue, ValidationError
 
 from almanak.backtest.history_logs import validate_logs
+from almanak.gateway.auth import loopback_endpoint
 from almanak.gateway.ethereum import DataError, EthereumReader
 from almanak.models import Address, Chain, Hash32, Model
 
@@ -424,9 +425,15 @@ def pointer_matches(value, target):
 
 class HistoricalReader(EthereumReader):
     def __init__(self, chain: Chain, endpoint: str, token: str):
-        super().__init__(chain, endpoint)
+        validated = loopback_endpoint(endpoint)
         # Outbound provider calls have deadlines; local reads may wait for throttling/retries.
-        self._client.timeout = httpx.Timeout(15.0, read=None)
+        client = httpx.Client(timeout=httpx.Timeout(15.0, read=None), trust_env=False)
+        try:
+            super().__init__(chain, validated, client=client)
+        except BaseException:
+            client.close()
+            raise
+        self._owns_client = True
         self.token = token
         self.used: set[str] = set()
         self.cache: OrderedDict[str, ReadEvidence] = OrderedDict()

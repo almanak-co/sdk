@@ -47,8 +47,16 @@ def test_deployed_pool_and_exact_quoter_reads_keep_requested_identity(row):
         contracts = Contracts.model_validate_json(json.dumps(row["contracts"]))
         block = reader.pin_block(row["block"]["number"])
         if "refused" in row:
-            with pytest.raises(DataError, match="callback revision is unverified"):
+            with pytest.raises(DataError, match="callback revision is unverified") as refused:
                 read_pool(reader, source, block)
+            message = str(refused.value)
+            assert source.pool in message
+            assert "bytes" in message and "code_hash 0x" in message
+            assert "verified revisions: lm_v4, lm_v1" in message
+            assert refused.value.details["pool"] == source.pool
+            assert refused.value.details["callback"].startswith("0x")
+            assert refused.value.details["code_length"] > 0
+            assert refused.value.details["verified_revisions"] == ["lm_v4", "lm_v1"]
             assert reader.seen == set(reader.records)
             return
         observed = read_pool(reader, source, block)

@@ -39,6 +39,7 @@ from almanak.models import address
 # the vendor throttles an address of ours after a few dozen.
 MAX_ACCOUNTS = 2
 MAX_CHAINS = 8
+MAX_ROWS = 10_000
 MAX_HEX_DIGITS = 64
 CENT = Decimal("0.01")
 # A vendor number further from one than this many decimal places is not a balance, a
@@ -75,12 +76,29 @@ def portfolio(source, accounts: list[str], include_unlisted: bool) -> dict:
     }
 
 
+def require_row_bound(count: int, listing: str) -> None:
+    if count > MAX_ROWS:
+        raise DataError("malformed", f"{SOURCE}: {listing}: response exceeds {MAX_ROWS} rows")
+
+
+def bounded_positions(position_rows: list[dict]) -> list[dict]:
+    require_row_bound(len(position_rows), "positions")
+    positions: list[dict] = []
+    for protocol in position_rows:
+        found = items(protocol)
+        require_row_bound(len(positions) + len(found), "positions")
+        positions.extend(position_report(protocol, item) for item in found)
+    return positions
+
+
 def account_report(source, account: str, include_unlisted: bool) -> dict:
     chain_rows, chains_at = source.fetch("chains", account)
     valued = funded(chain_rows)
-    token_rows, tokens_at = [], None
+    token_rows: list[dict] = []
+    tokens_at = None
     for label, _ in valued[:MAX_CHAINS]:
         found, received = source.fetch("tokens", account, label)
+        require_row_bound(len(token_rows) + len(found), "tokens")
         if any(row.get("chain") != label for row in found):
             raise DataError("malformed", f"{SOURCE}: tokens: a row is on another chain")
         token_rows += found
@@ -90,9 +108,7 @@ def account_report(source, account: str, include_unlisted: bool) -> dict:
     position_rows, positions_at = source.fetch("positions", account)
     held = [token_report(row) for row in token_rows]
     listed = [token for token in held if include_unlisted or token["vendor_flags"]["core"]]
-    positions = [
-        position_report(protocol, item) for protocol in position_rows for item in items(protocol)
-    ]
+    positions = bounded_positions(position_rows)
     # Tokens on a chain that was not read are not measured, so there is no total.
     tokens_usd = None if unread else total([token["value_usd"] for token in listed])
     positions_usd = total([position["net_usd"] for position in positions])
@@ -120,6 +136,7 @@ def funded(chain_rows: list[dict]) -> list[tuple[str, Decimal | None]]:
     """The chains to read, largest value first: every one the vendor's summary does
     not value at zero. A chain whose value cannot be read is not known to be empty,
     so it is kept, after the valued ones."""
+    require_row_bound(len(chain_rows), "chains")
     valued: dict[str, Decimal | None] = {}
     for row in chain_rows:
         label, value = identifier(row.get("id")), decimal(row.get("usd_value"))
@@ -249,12 +266,15 @@ def position_report(protocol: dict, item: dict) -> dict:
 def legs(detail: dict) -> dict:
     """Each token list of the vendor's detail under its own name: supply, borrow, reward."""
     found = {}
+    total_legs = 0
     for key, value in detail.items():
         if not key.endswith(TOKEN_LIST) or not isinstance(value, list):
             continue
         leg = identifier(key.removesuffix(TOKEN_LIST))
         if leg is None:
             raise DataError("malformed", f"{SOURCE}: a position leg has no readable name")
+        total_legs += len(value)
+        require_row_bound(total_legs, "positions")
         if not all(isinstance(row, dict) for row in value):
             raise DataError("malformed", f"{SOURCE}: a position leg is not a token row")
         found[leg] = [token_report(row) for row in value]

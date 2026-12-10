@@ -805,3 +805,119 @@ def test_a_failure_closing_the_market_readers_keeps_the_findings_already_made(mo
     warnings = checks.market_findings(SimpleNamespace(), None, args, RunMode.PRODUCTION)
     assert warnings[0] == price and warnings[1]["code"] == "market_read"
     assert "RuntimeError: client close failed" in warnings[1]["message"]
+
+
+def test_historical_state_probe_warns_on_multi_mode_production_and_refuses_latest_fork(
+    monkeypatch,
+):
+    from almanak.caip import ChainId
+    from almanak.gateway.ethereum import DataError
+    from almanak.gateway.fork_compatibility import (
+        HISTORICAL_STATE_DEPTH,
+        check_provider_code,
+        probe_historical_state,
+    )
+    from almanak.models import Block, Chain
+
+    chain = ChainId("eip155:56")
+    contract = "0x" + "ab" * 20
+    head = Block(
+        chain=Chain(chain_id=chain, environment="mainnet"),
+        number=500_000,
+        hash="0x" + "11" * 32,
+        timestamp=1_790_000_000,
+    )
+
+    class PrunedReader:
+        def __init__(self, historical_code=None):
+            self.historical_code = historical_code
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def verify_chain(self):
+            return None
+
+        def pin_block(self, selector):
+            assert selector == "latest"
+            return head
+
+        def _rpc(self, method, params):
+            self.calls.append((method, params))
+            if self.historical_code is None:
+                raise DataError(
+                    "rpc", "eth_getCode: RPC rejected the requested read (missing trie node)"
+                )
+            return self.historical_code
+
+        def batch(self, calls):
+            return ["0x6000" for _ in calls]
+
+    # Direct probe: refuses with chain and probed block number when pruned.
+    pruned = PrunedReader()
+    with pytest.raises(DataError, match="block 400000") as refused:
+        probe_historical_state(pruned, chain, head.number, contract)
+    assert refused.value.kind == "historical_state"
+    assert str(chain) in str(refused.value)
+    assert pruned.calls == [("eth_getCode", [contract, hex(head.number - HISTORICAL_STATE_DEPTH)])]
+
+    # Archive reader passes.
+    archive_reader = PrunedReader(historical_code="0x6000")
+    probe_historical_state(archive_reader, chain, head.number, contract)
+
+    # Multi-mode production check emits a non-blocking historical_state warning.
+    market = SimpleNamespace(
+        name="pool",
+        resolved=SimpleNamespace(
+            block=head,
+            assets=(),
+            identities=(SimpleNamespace(address=contract),),
+        ),
+    )
+    monkeypatch.setattr("almanak.check_warnings.market_gas_warnings", lambda *_: [])
+    monkeypatch.setattr(checks.MarketReads, "pinned", lambda self, c: (PrunedReader(), head))
+    operator = SimpleNamespace(modes=(RunMode.PRODUCTION, RunMode.BACKTEST))
+    warnings = checks.market_findings(
+        SimpleNamespace(gas=()),
+        operator,
+        SimpleNamespace(env_file=None),
+        RunMode.PRODUCTION,
+        (market,),
+    )
+    assert len(warnings) == 1
+    assert (warnings[0]["code"], warnings[0]["field"]) == ("historical_state", "operator.networks")
+    assert "block 400000" in warnings[0]["message"]
+
+    # Production-only operator emits no historical_state warning.
+    prod_only = SimpleNamespace(modes=(RunMode.PRODUCTION,))
+    assert (
+        checks.market_findings(
+            SimpleNamespace(gas=()),
+            prod_only,
+            SimpleNamespace(env_file=None),
+            RunMode.PRODUCTION,
+            (market,),
+        )
+        == []
+    )
+
+    # Latest-anchor fork compatibility check refuses a non-archive provider.
+    plan = SimpleNamespace(
+        forks=(SimpleNamespace(chain=head.chain, provider="unused", block="latest"),),
+        funds=(),
+    )
+    monkeypatch.setattr("almanak.gateway.fork_config.provider_endpoint", lambda *_: "http://unused")
+    monkeypatch.setattr("almanak.gateway.read_endpoints.mainnet_reader", lambda *_: PrunedReader())
+    with pytest.raises(DataError, match="block 400000") as fork_refused:
+        check_provider_code(plan, (market,), Path("/unused"))
+    assert fork_refused.value.kind == "historical_state"
+
+    monkeypatch.setattr(
+        "almanak.gateway.read_endpoints.mainnet_reader",
+        lambda *_: PrunedReader(historical_code="0x6000"),
+    )
+    check_provider_code(plan, (market,), Path("/unused"))

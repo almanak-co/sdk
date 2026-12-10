@@ -91,6 +91,32 @@ def verify_pool_code(reader, source, block):
     return pool
 
 
+LM_REVISIONS = ("lm_v4", "lm_v1")
+
+
+def unverified_callback_error(pool: str, callback: str, error: DataError) -> DataError:
+    base = error.details or {}
+    details: dict[str, object] = {
+        "pool": pool,
+        "callback": callback,
+        "verified_revisions": list(LM_REVISIONS),
+    }
+    parts: list[str] = []
+    if "code_length" in base:
+        details["code_length"] = base["code_length"]
+        parts.append(f"{base['code_length']} bytes")
+    if "code_hash" in base:
+        details["code_hash"] = base["code_hash"]
+        parts.append(f"code_hash {base['code_hash']}")
+    parts.append(f"verified revisions: {', '.join(LM_REVISIONS)}")
+    return DataError(
+        "revision",
+        f"Pancake liquidity-mining callback revision is unverified: "
+        f"pool {pool} callback {callback} ({', '.join(parts)})",
+        details=details,
+    )
+
+
 def verify_callback(reader, source, block):
     callback = reader.call(source.pool, "lmPool()", block, outputs=("address",))[0]
     if callback == ZERO_ADDRESS:
@@ -100,14 +126,12 @@ def verify_callback(reader, source, block):
             reader,
             callback,
             block,
-            tuple((role, revisions()[role]) for role in ("lm_v4", "lm_v1")),
+            tuple((role, revisions()[role]) for role in LM_REVISIONS),
         )
     except DataError as error:
         if error.kind != "revision":
             raise
-        raise DataError(
-            "revision", "Pancake liquidity-mining callback revision is unverified"
-        ) from error
+        raise unverified_callback_error(source.pool, callback, error) from error
     match(values, {"pool": int(source.pool, 16)})
     if any(not 0 < value < 2**160 for value in values.values()):
         raise DataError("identity", "Pancake LM immutable dependency has an invalid address word")

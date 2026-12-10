@@ -471,10 +471,11 @@ def recent_tip(reader, block: int) -> int:
 
 def command(args) -> int:
     from almanak.checks import selected_paths
+    from almanak.configuration.yaml import load as load_yaml
 
     config, _ = selected_paths(args)
-    author = yaml.safe_load(Path(config).read_text())
-    raw = yaml.safe_load(Path(args.backtest_config).read_text())
+    author = load_yaml(Path(config)).value
+    raw = load_yaml(Path(args.backtest_config)).value
     end = _instant(args.end) if args.end else None
     observed = observe(author, Path(args.env_file), args.days, end)
     document, changes = rewrite(raw, author, observed, gas_references())

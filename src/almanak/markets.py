@@ -9,8 +9,6 @@ import json
 import re
 from pathlib import Path
 
-import yaml
-
 ADDRESS = re.compile(r"^0x(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 
 
@@ -32,8 +30,9 @@ def resolve(args) -> dict:
     names, so markets on one chain never read different states."""
     from almanak.ax import observation_reader
     from almanak.caip import ChainId
+    from almanak.configuration.yaml import load as load_yaml
 
-    document = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
+    document = load_yaml(Path(args.config)).value
     resolved: dict[str, dict] = {}
     assets: dict[str, dict] = {}
     blocks: dict[str, dict] = {}

@@ -10,6 +10,7 @@ A symbol names candidates only: the author still states the CAIP-19 identity.
 
 import contextvars
 import re
+import string
 import unicodedata
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +24,9 @@ from eth_abi import decode
 from eth_abi.exceptions import DecodingError
 from eth_utils import keccak
 
+from almanak.ax_portfolio import MAX_IDENTIFIER, NAME_MARKS, display
+from almanak.ax_portfolio import name as bounded_name
+from almanak.ax_portfolio import symbol as bounded_symbol
 from almanak.caip import AssetType, ChainId
 from almanak.connectors.discovery import pool_discovery
 from almanak.connectors.uniswap_v4.networks import roles_for
@@ -72,16 +76,32 @@ FACTORY_CONNECTORS = tuple(c for c, found in pool_discovery().items() if found.a
 V4_SPACING = {100: 1, 500: 10, 3000: 60, 10000: 200}
 NATIVE_PLACEHOLDERS = (ZERO_ADDRESS, "0x" + "ee" * 20)
 CENT = Decimal("0.01")
+MAX_POOL_NAME = 64
+POOL_NAME_MARKS = NAME_MARKS + "%"
+SLUG = frozenset(string.ascii_letters + string.digits + "._-")
+
+
+def pool_name(value: object) -> str | None:
+    """The vendor's pool label, or absent when it is not a short printable pair label."""
+    return display(value, MAX_POOL_NAME, POOL_NAME_MARKS)
+
+
+def slug(value: object) -> str | None:
+    """A bounded ASCII vendor identifier without spaces, slashes or colons."""
+    if not isinstance(value, str) or not 0 < len(value) <= MAX_IDENTIFIER:
+        return None
+    return value if set(value) <= SLUG else None
 
 
 @dataclass(frozen=True)
 class PoolCandidate:
     pool: str
     vendor_dex: str
-    name: str
+    name: str | None
     tokens: tuple[str | None, str | None]
     liquidity_usd: str | None
     volume_24h_usd: str | None
+    fee_pips: int | None = None
 
     def report(self) -> dict:
         return {
@@ -154,8 +174,8 @@ def rows(result: object) -> list[dict]:
 
 def pool_candidate(row: dict, chain: ChainId) -> PoolCandidate | None:
     attributes = row.get("attributes")
-    dex = related(row, "dex")
-    if not isinstance(attributes, dict) or not isinstance(dex, str):
+    dex = slug(related(row, "dex"))
+    if not isinstance(attributes, dict) or dex is None:
         return None
     pool = attributes.get("address")
     if (
@@ -164,16 +184,19 @@ def pool_candidate(row: dict, chain: ChainId) -> PoolCandidate | None:
     ):
         return None
     volume = attributes.get("volume_usd")
+    raw_name = attributes.get("name")
+    fee_pips = vendor_fee(raw_name if isinstance(raw_name, str) and len(raw_name) <= 256 else None)
     return PoolCandidate(
         pool=pool.lower(),
         vendor_dex=dex,
-        name=str(attributes.get("name", "")),
+        name=pool_name(raw_name),
         tokens=(
             token_address(related(row, "base_token"), chain),
             token_address(related(row, "quote_token"), chain),
         ),
         liquidity_usd=usd(attributes.get("reserve_in_usd")),
         volume_24h_usd=usd(volume.get("h24")) if isinstance(volume, dict) else None,
+        fee_pips=fee_pips,
     )
 
 
@@ -181,19 +204,18 @@ def token_candidate(row: dict) -> TokenCandidate | None:
     attributes = row.get("attributes")
     if not isinstance(attributes, dict):
         return None
-    symbol = attributes.get("symbol")
+    raw_symbol = attributes.get("symbol")
     try:
         token = address(attributes.get("address"))
     except ValueError:
         return None
-    if not isinstance(symbol, str):
+    if not isinstance(raw_symbol, str):
         return None
-    coin = attributes.get("coingecko_coin_id")
     return TokenCandidate(
         address=token,
-        symbol=symbol,
-        name=str(attributes.get("name", "")),
-        coin_id=coin if isinstance(coin, str) else None,
+        symbol=bounded_symbol(raw_symbol),
+        name=bounded_name(attributes.get("name")),
+        coin_id=slug(attributes.get("coingecko_coin_id")),
         liquidity_usd=usd(attributes.get("total_reserve_in_usd")),
     )
 
@@ -289,10 +311,10 @@ def symbol_key(symbol: str) -> str:
 
 def onchain_symbol(reader, block: Block, token: TokenCandidate) -> str | None:
     try:
-        (symbol,) = reader.call(token.address, "symbol()", block, outputs=("string",))
+        (raw,) = reader.call(token.address, "symbol()", block, outputs=("string",))
     except DataError:
         return None
-    return symbol
+    return bounded_symbol(raw)
 
 
 def concurrently(read: Callable, items: list) -> list:
@@ -784,7 +806,7 @@ def without_selection(summary: dict) -> dict:
 
 
 def v4_selection(chain: ChainId, pool: PoolCandidate):
-    fee = vendor_fee(pool.name)
+    fee = pool.fee_pips if pool.fee_pips is not None else vendor_fee(pool.name)
     if fee not in V4_SPACING or None in pool.tokens:
         return None
     currencies = sorted(
@@ -804,8 +826,10 @@ def v4_selection(chain: ChainId, pool: PoolCandidate):
     )
 
 
-def vendor_fee(name: str) -> int | None:
+def vendor_fee(name: str | None) -> int | None:
     """The fee in hundredths of a basis point from a vendor pool name such as `WETH / USDC 0.3%`."""
+    if name is None:
+        return None
     match = re.search(r"(\d+(?:\.\d+)?)%$", name.strip())
     if match is None:
         return None

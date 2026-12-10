@@ -19,6 +19,15 @@ its changelog is on the `v2` branch.
   transactions stay legacy. A bid closer to the base fee can stay unmined when the base
   fee rises; the signed step then stays pending and `ax recover` sends the same bytes
   again without re-pricing them (#63).
+- `almanak status` reports an active fee-ceiling hold as a live, unpersisted `hold`
+  object (`kind`, `field`, `since_seconds`, `attempts`) computed from the coordinator's
+  `gas_ceiling_hold` UTC `since` timestamp (falling back to `elapsed_seconds`), keeping
+  the existing prose `diagnostic` unchanged (#95).
+- `almanak check --online` probes historical state (`head - 100000`) when checking a
+  latest-anchor fork target (failing closed in `fork_compatibility` with
+  `historical_state`) and emits a non-blocking `historical_state` warning during
+  `--production --online` checks when the operator also declares fork or backtest
+  modes (#94).
 - Opt-in live QA under `scripts/live_qa`, outside default pytest and CI. The read
   level runs `almanak ax` reads on the public endpoints without a key, compares them
   with direct reads and reports each case as pass, fail or blocked. The write level
@@ -31,6 +40,10 @@ its changelog is on the `v2` branch.
   agent both.
 
 ### Changed
+- Unverified PancakeSwap V3 liquidity-mining callback refusals now include the pool
+  address, callback address, bytecode length, keccak code hash, and verified revision
+  names (`lm_v4, lm_v1`) in both the error message and structured `details`, without
+  issuing an extra RPC read (#96).
 - `almanak ax revoke-exchange` on a wallet with nothing left to revoke exits 0 instead
   of failing with `invalid_input` and exit 1. It plans and signs nothing and reports
   `executed: false`, `completed: true`, `position_before` and a `note` that starts
@@ -41,6 +54,32 @@ its changelog is on the `v2` branch.
   command. The result is the command's reading of one block, not on-chain enforcement.
 
 ### Fixed
+- Author source reads (`strategy.py`, `parameters.py`, `dashboard.py`) refuse symbolic
+  links, non-regular files and sources exceeding the worker byte cap before compiling
+  or AST inspection, closing host-file disclosure into the sandbox.
+- Safe/Zodiac Roles 2.1.0 storage verification (`roles_storage.py`) checks
+  `Periphery.unwrappers` (storage slot 6) for every grant and refuses any registered
+  transaction unwrapper that would bypass verified `scopeConfig` conditions.
+- Sandbox and transport hardening: the macOS `sandbox-exec` profile drops bare
+  `mach-lookup` and scopes `file-read-metadata` to explicit readable runtime paths
+  (narrowing shared host prefixes); Linux seccomp denies `unshare`, `setns`, `execve`,
+  mount and kernel-control syscalls and fails closed on unresolved core syscalls;
+  loopback gateway/history HTTP clients disable environment proxies (`trust_env=False`);
+  backtest `gateway-auth.token` files are created atomically with `0600` permissions;
+  `backtest/recent.py` and `markets.py` use the hardened YAML loader; `ax_discovery.py`
+  bounds vendor and on-chain text; and external HTTP readers stream responses within
+  explicit byte and JSON recursion limits.
+- Hot-path EVM execution and auditing batch independent pinned reads and cut redundant
+  RPC round trips: `EthereumReader.batch_many` dispatches bounded concurrent JSON-RPC
+  batches (respecting `provider_limit`), `EvmGateway.audit_outcomes` batches receipt
+  and deduplicated block-header audits, `estimate_execution` and `require_nonce_unused`
+  batch `latest`/`pending` nonce counts, `AuthorityReader.prefetch` runs up to 4
+  batches in flight, and `payer_balance` reuses the already-validated submission
+  snapshot within the same broadcast request. Operators on higher-latency links may
+  configure `ALMANAK_GATEWAY_TIMEOUT_SECONDS` (10 to 600 s, default 60 s), scaling the
+  gateway's read deadline in lockstep. `EthereumReader` also guards its header/proof
+  caches with a lock, disables env proxies on local transports, and enforces JSON
+  response size and recursion bounds (#97).
 - A direct `almanak ax --execute` action, or a strategy run, no longer ends with
   `gateway coordinator heartbeat failed` because its own send was slow. A broadcast
   sends while the gateway holds the journal's write lock, and no lease renewal can be
