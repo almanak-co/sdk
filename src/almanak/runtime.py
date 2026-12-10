@@ -77,7 +77,12 @@ CEILING_HOLDS = ("gas_price", "gas_fee_quote")
 # REPLAN_ATTEMPTS consecutive times per chain route, waiting
 # attempt * REPLAN_BACKOFF_SECONDS between them, and then stops with the refusal's reason.
 MARKET_REFUSALS = ("simulation_reverted", "price_movement", "hook_terms", "deadline_margin")
-REPLANNED = ("stale_plan", *MARKET_REFUSALS)
+# A banded mint whose executable liquidity falls below its explicit deployment floor. The
+# decision is discarded for the next one, but the refusal never consumes the market re-plan
+# budget: the pool may stay below the floor for as long as it likes, and stopping a running
+# strategy after a fixed number of attempts is the failure this refusal exists to replace.
+DEPLOY_REFUSALS = ("deploy_floor",)
+REPLANNED = ("stale_plan", *MARKET_REFUSALS, *DEPLOY_REFUSALS)
 REPLAN_ATTEMPTS = 5
 REPLAN_BACKOFF_SECONDS = 15
 
@@ -721,6 +726,19 @@ class Runtime:
                 if budget.stages.get(self.route(), set()) <= {"prepare"}:
                     budget.reset(self.route())
                 raise CeilingHold(exc.kind, str(exc)) from exc
+            if exc.kind in DEPLOY_REFUSALS:
+                # Nothing is signed. Log it and fall through to the shared discard below:
+                # the decision is dropped so the next due evaluation prices a fresh entry,
+                # and `count_replan` leaves the market budget untouched, so this never
+                # stops a strategy that is waiting for the pool to come back inside its
+                # floor.
+                log_event(
+                    "deploy_floor_refused",
+                    kind=exc.kind,
+                    stage="prepare",
+                    retry="next_decision",
+                    reason=str(exc),
+                )
             if exc.kind not in REPLANNED:
                 raise
             self.count_replan(exc, "prepare")

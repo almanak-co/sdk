@@ -9,7 +9,14 @@ import pytest
 from eth_abi import decode, encode
 
 from almanak.caip import AssetId
-from almanak.connectors.concentrated_math import amounts, sqrt_at_tick
+from almanak.connectors.composition import connector_for
+from almanak.connectors.concentrated_math import (
+    amount_delta,
+    amounts,
+    liquidity_for,
+    next_price,
+    sqrt_at_tick,
+)
 from almanak.connectors.uniswap_v3 import abi, liquidity_permissions, planning, receipts
 from almanak.connectors.uniswap_v3.api import Actions
 from almanak.connectors.uniswap_v3.authority import admit, declared
@@ -25,10 +32,12 @@ from almanak.connectors.v3_pool_author_inputs import (
     width_from_bps,
 )
 from almanak.connectors.v3_pool_domain import TickBand
+from almanak.connectors.v3_pool_observations import rebalance_amount
 from almanak.dex_intents import OpenLiquidity, TickBounds
 from almanak.gateway.ethereum import DataError
 from almanak.gateway.roles_conditions import signed_at_least, signed_at_most
 from almanak.models import AssetAmount, Block
+from almanak.runtime import REPLAN_ATTEMPTS, Runtime
 from tests.uniswap_v3_support import captured_rows, parameters
 
 ROW = captured_rows()[0]
@@ -447,6 +456,40 @@ def test_rebalance_quote_swaps_the_surplus_side():
     assert "entry_quote" not in result
 
 
+def test_rebalance_sizes_against_the_price_its_own_swap_leaves():
+    """A one-spacing band cannot be balanced at the pre-swap spot.
+
+    The swap moves the price, and across one tick spacing the ratio the position
+    consumes turns enough that a constant-spot input leaves the full-inventory
+    mint to spend only its limiting side: about half the bought asset stays idle.
+    """
+    config = band_parameters(lower=ALIGNED, upper=ALIGNED + SPACING, width=SPACING)
+    target = config.target("position")
+    owned = owned_for(config, 0, 100 * 10**18)
+    liquidity = 3 * 10**19
+    tick = ALIGNED + SPACING // 2
+    observed_pool = SimpleNamespace(
+        sqrt_price_x96=sqrt_at_tick(tick), tick=tick, liquidity=liquidity
+    )
+    rebalance = rebalance_amount(owned, observed_pool)
+    assert rebalance.asset == target.assets[1]
+    assert 0 < rebalance.amount < owned.inventory1.amount // 2
+
+    # Simulate the swap at the pool's liquidity, then the mint built from the
+    # whole post-swap inventory: both sides are spent, not just the limiting one.
+    after = rebalance.amount * (1_000_000 - target.pool.fee) // 1_000_000
+    moved = next_price(observed_pool.sqrt_price_x96, liquidity, after, False)
+    held0 = amount_delta(observed_pool.sqrt_price_x96, moved, liquidity, True, up=False)
+    held1 = owned.inventory1.amount - rebalance.amount
+    selected = target.band.centered(tick, target.pool.tick_spacing)
+    lower, upper = sqrt_at_tick(selected.lower), sqrt_at_tick(selected.upper)
+    consumed0, consumed1 = amounts(
+        liquidity_for(held0, held1, moved, lower, upper), moved, lower, upper
+    )
+    assert consumed0 >= held0 * 99 // 100
+    assert consumed1 >= held1 * 99 // 100
+
+
 def test_actions_swap_follows_the_rebalance_quote():
     config = band_parameters()
     target = config.target("position")
@@ -551,3 +594,130 @@ def test_v4_fork_assertions_accept_mint_and_burn_cycles_inside_the_band():
     outside = TickRange(lower=BAND["upper"] - 500, upper=BAND["upper"] + 500)
     with pytest.raises(ValueError):
         checks.assert_band_liquidity(target, [outcome("mint", selected=outside)] + cycle[1:])
+
+
+# A live entry balanced its maxima at the decision price and minted after an external
+# seller moved the pool one tick lower. These two prices are the on-chain records.
+DECIDED_PRICE = 758837565094899616035282352813
+PLANNED_PRICE = 758446231799964851313789758120
+LIVE_MAXIMA = (288473144266061165, 273470566138535492806)
+
+
+def test_banded_mint_after_a_one_sided_move_deploys_only_its_decided_share():
+    lower, upper = sqrt_at_tick(45100), sqrt_at_tick(45200)
+    planned = liquidity_for(*LIVE_MAXIMA, DECIDED_PRICE, lower, upper)
+    executed = liquidity_for(*LIVE_MAXIMA, PLANNED_PRICE, lower, upper)
+    assert executed == 2917710056844284890652  # NFT 7861237's minted liquidity
+    assert executed * 10000 // planned == 4657  # 46.57% of what the inventory buys
+
+
+def decision_state(config, price):
+    target = config.target("position")
+    observed = SimpleNamespace(target=target, pool=SimpleNamespace(sqrt_price_x96=price))
+    return SimpleNamespace(
+        capabilities=declared(config),
+        decision=SimpleNamespace(observations=[observed]),
+    )
+
+
+def banded_live_entry():
+    config = band_parameters(lower=45100, upper=45200, width=100)
+    selected = TickRange(lower=45100, upper=45200)
+    owned = owned_for(config, *LIVE_MAXIMA)
+    return config, owned, open_intent(config, owned, selected)
+
+
+def test_planner_refuses_a_banded_mint_below_the_deployment_floor():
+    config, owned, intent = banded_live_entry()
+    state = decision_state(config, DECIDED_PRICE)
+    moved = before_for(config, owned)
+    moved.pool = SimpleNamespace(sqrt_price_x96=PLANNED_PRICE, tick=45181)
+    with pytest.raises(DataError, match="4657 bps") as error:
+        planning.operation(config, state, intent, moved)
+    # A market refusal the runtime retries, never a plain ValueError the gateway turns
+    # into invalid_request and the coordinator stops on.
+    assert error.value.kind == "deploy_floor"
+    assert "5000 bps floor" in str(error.value)
+
+
+def test_planner_mints_a_banded_entry_that_clears_the_deployment_floor():
+    config, owned, intent = banded_live_entry()
+    state = decision_state(config, DECIDED_PRICE)
+    # A move that still deploys 5881 bps of the planned inventory (tick 45185).
+    moved = before_for(config, owned)
+    moved.pool = SimpleNamespace(sqrt_price_x96=sqrt_at_tick(45185), tick=45185)
+    operation = planning.operation(config, state, intent, moved)
+    assert operation.kind == "mint"
+    unmoved = before_for(config, owned)
+    unmoved.pool = SimpleNamespace(sqrt_price_x96=DECIDED_PRICE, tick=45191)
+    assert planning.operation(config, state, intent, unmoved).kind == "mint"
+
+
+class RefusedState:
+    """The checkpoint fields one preparation tick reads, without a sandboxed strategy."""
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+    def model_copy(self, update=None):
+        clone = RefusedState(**self.__dict__)
+        clone.__dict__.update(update or {})
+        return clone
+
+
+class RefusedJournal:
+    def __init__(self, state):
+        self.state = state
+
+    def load(self):
+        return self.state
+
+    def update(self, change):
+        self.state = change(self.state)
+        return self.state
+
+
+def test_a_deploy_floor_refusal_is_dropped_and_never_stops_the_coordinator(capsys):
+    config, _, intent = banded_live_entry()
+    refusal = (
+        "price moved since the inventory was sized: the plan deploys 4657 bps of it,"
+        " below the 5000 bps floor"
+    )
+
+    def prepare(state, intent):
+        raise DataError("deploy_floor", refusal)
+
+    deciding = RefusedState(
+        config=config,
+        work=(),
+        integrity_error=None,
+        delivered=0,
+        outcomes=(),
+        mode="running",
+        initialized=True,
+        plan=None,
+        pending=None,
+        decision=SimpleNamespace(intent=intent, observations=()),
+    )
+    journal = RefusedJournal(deciding)
+    runtime = object.__new__(Runtime)
+    runtime.connector = connector_for(config)
+    runtime.journal = journal
+    runtime.gateway = SimpleNamespace(chain=None, prepare=prepare)
+    runtime.closed = False
+    runtime.fault = lambda *args: None
+    # Several times past the market re-plan cap: a running strategy must keep deciding.
+    for _ in range(REPLAN_ATTEMPTS * 3):
+        journal.state = deciding
+        assert runtime.tick() is False
+        # The decision is discarded, so the next due evaluation prices a fresh entry.
+        assert journal.load().decision is None and journal.load().plan is None
+        # The refusal never consumes the market re-plan budget that stops a coordinator.
+        assert runtime.replanning().attempts == {}
+    lines = [
+        json.loads(line)
+        for line in capsys.readouterr().err.splitlines()
+        if line.startswith('{"event": "deploy_floor_refused"')
+    ]
+    assert [line["kind"] for line in lines] == ["deploy_floor"] * (REPLAN_ATTEMPTS * 3)
+    assert all(line["retry"] == "next_decision" for line in lines)
