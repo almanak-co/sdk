@@ -44,6 +44,21 @@ its changelog is on the `v2` branch.
   command. The result is the command's reading of one block, not on-chain enforcement.
 
 ### Fixed
+- Author source reads (`strategy.py`, `parameters.py`, `dashboard.py`) refuse symbolic
+  links, non-regular files and sources exceeding the worker byte cap before compiling
+  or AST inspection, closing host-file disclosure into the sandbox.
+- Safe/Zodiac Roles 2.1.0 storage verification (`roles_storage.py`) checks
+  `Periphery.unwrappers` (storage slot 6) for every grant and refuses any registered
+  transaction unwrapper that would bypass verified `scopeConfig` conditions.
+- Sandbox and transport hardening: the macOS `sandbox-exec` profile drops bare
+  `mach-lookup` and scopes `file-read-metadata` to explicit readable runtime paths
+  (narrowing shared host prefixes); Linux seccomp denies `unshare`, `setns`, `execve`,
+  mount and kernel-control syscalls and fails closed on unresolved core syscalls;
+  loopback gateway/history HTTP clients disable environment proxies (`trust_env=False`);
+  backtest `gateway-auth.token` files are created atomically with `0600` permissions;
+  `backtest/recent.py` and `markets.py` use the hardened YAML loader; `ax_discovery.py`
+  bounds vendor and on-chain text; and external HTTP readers stream responses within
+  explicit byte and JSON recursion limits.
 - Hot-path EVM execution and auditing batch independent pinned reads and cut redundant
   RPC round trips: `EthereumReader.batch_many` dispatches bounded concurrent JSON-RPC
   batches (respecting `provider_limit`), `EvmGateway.audit_outcomes` batches receipt

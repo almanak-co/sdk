@@ -50,6 +50,7 @@ from almanak.backtest.vendor import VendorEvidence, price_records, requests_for,
 from almanak.connectors.aave_v4.deployments import verify_deployments
 from almanak.connectors.aave_v4.domain import ReserveObservation
 from almanak.gateway.auth import read_token
+from almanak.gateway.credentials import write_private
 from almanak.triggers import IntervalSelection
 
 # Files a public root retains in the dataset directory before acquisition starts.
@@ -217,9 +218,7 @@ def provision(directory, settings, reserves, resolution_facts=None):
         write_json(path, request)
     token = directory / "gateway-auth.token"
     if not token.exists():
-        with token.open("x") as output:
-            token.chmod(0o600)
-            output.write(secrets.token_hex(32))
+        write_private(token, secrets.token_hex(32))
     prior = directory / "collection-history.jsonl"
     with prior.open("a") as output:
         output.write(

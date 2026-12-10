@@ -107,3 +107,36 @@ def test_key_symlink_into_readable_source_is_refused(tmp_path):
     key.symlink_to(Path(sandbox.__file__).parent / "secret.json")
     with pytest.raises(ValueError, match="strategy-readable"):
         sandbox.worker_command(key_file=key)
+
+
+def test_macos_sandbox_omits_bare_mach_lookup_and_scopes_metadata_reads(tmp_path):
+    runtime_dir = tmp_path / "venv" / "lib"
+    runtime_dir.mkdir(parents=True)
+    command = sandbox.macos_command((runtime_dir,))
+    assert command[:2] == ["/usr/bin/sandbox-exec", "-p"]
+    policy = command[2]
+    assert "(allow mach-lookup)" not in policy
+    assert "(allow file-read-metadata)" not in policy
+    assert f'(subpath "{runtime_dir.resolve()}")' in policy
+    assert f'(literal "{tmp_path.resolve()}")' in policy
+    assert '(literal "/dev")' in policy
+
+
+def test_readable_paths_narrows_shared_host_prefixes(tmp_path, monkeypatch):
+    shared = tmp_path / "homebrew"
+    version = f"python{sandbox.sys.version_info.major}.{sandbox.sys.version_info.minor}"
+    py_lib = shared / "lib" / version
+    py_bin = shared / "bin"
+    secret_dir = shared / "etc"
+    for directory in (py_lib, py_bin, secret_dir):
+        directory.mkdir(parents=True)
+    monkeypatch.setattr(sandbox, "shared_prefixes", lambda: frozenset({shared.resolve()}))
+    monkeypatch.setattr(sandbox, "python_library_path", lambda: None)
+    monkeypatch.setattr(sandbox.sysconfig, "get_paths", lambda: {"stdlib": str(py_lib)})
+    monkeypatch.setattr(sandbox.sys, "prefix", str(shared))
+    monkeypatch.setattr(sandbox.sys, "base_prefix", str(shared))
+    monkeypatch.setattr(sandbox.sys, "_base_executable", str(py_bin / "python3"))
+    paths = sandbox.readable_paths()
+    assert shared not in paths
+    assert secret_dir not in paths
+    assert py_lib in paths and py_bin in paths

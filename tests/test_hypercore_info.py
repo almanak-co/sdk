@@ -418,3 +418,60 @@ def test_the_gateway_opens_one_api_client_on_first_use(tmp_path):
     with first as entered:
         assert entered is first
     gateway.close()
+
+
+def test_loopback_clients_ignore_proxy_env_while_mainnet_keeps_it(gateway, token_file, monkeypatch):
+    url, _, _ = gateway
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    with GatewayInfo(url, token_file.read_text()) as info:
+        assert info.client._trust_env is False
+        assert info.fetch(InfoRequest(info=UserRole(user=USER))).result == {"role": "user"}
+    with HyperCoreInfo(model="http://127.0.0.1:9999") as local:
+        assert local.client._trust_env is False
+    with HyperCoreInfo() as mainnet:
+        assert mainnet.client._trust_env is True
+
+
+def test_hypercore_clients_refuse_oversized_and_deeply_nested_json(monkeypatch):
+    from almanak.gateway import http_bounds
+
+    deep = "[" * 10_000 + "]" * 10_000
+    request = InfoRequest(info=UserRole(user=USER))
+    with pytest.raises(DataError) as nested:
+        direct(lambda _: httpx.Response(200, text=deep)).fetch(request)
+    assert nested.value.kind == "malformed"
+
+    with GatewayInfo("http://127.0.0.1:9", "tok") as gw:
+        gw.client = httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, text=deep))
+        )
+        with pytest.raises(DataError) as gw_nested:
+            gw.fetch(request)
+        assert gw_nested.value.kind == "gateway_unavailable"
+
+    class HugeStream(httpx.SyncByteStream):
+        def __init__(self):
+            self.yielded = 0
+
+        def __iter__(self):
+            for _ in range(100):
+                self.yielded += 1
+                yield b"a" * 4096
+
+    monkeypatch.setattr(http_bounds, "MAX_RESPONSE_BYTES", 8192)
+    monkeypatch.setattr(hypercore_info, "MAX_RESPONSE_BYTES", 8192)
+    stream = HugeStream()
+    with pytest.raises(DataError) as large:
+        direct(lambda _: httpx.Response(200, stream=stream)).fetch(request)
+    assert large.value.kind == "malformed"
+    assert stream.yielded < 10
+
+    gw_stream = HugeStream()
+    with GatewayInfo("http://127.0.0.1:9", "tok") as gw:
+        gw.client = httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=gw_stream))
+        )
+        with pytest.raises(DataError) as gw_large:
+            gw.fetch(request)
+        assert gw_large.value.kind == "malformed"
+    assert gw_stream.yielded < 10

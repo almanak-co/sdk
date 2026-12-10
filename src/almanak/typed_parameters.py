@@ -120,16 +120,20 @@ def model_fields(path) -> frozenset[str] | None:
     resolved by loading the strategy, which happens in the sandbox worker. A missing or
     unparsable file is left to the strategy read that reports it.
     """
-    if path is not None and (shared := Path(path).with_name("parameters.py")).is_file():
-        fields = model_fields_of(shared)
-        if fields is not None:
-            return fields
+    if path is not None:
+        shared = Path(path).with_name("parameters.py")
+        if not shared.is_symlink() and shared.is_file():
+            fields = model_fields_of(shared)
+            if fields is not None:
+                return fields
     return model_fields_of(path)
 
 
 def model_fields_of(path) -> frozenset[str] | None:
+    from almanak.strategy import read_author_file
+
     try:
-        source = Path(path).read_text()
+        source = read_author_file(Path(path))
         tree = ast.parse(source)
     except (TypeError, OSError, SyntaxError, ValueError):
         return None

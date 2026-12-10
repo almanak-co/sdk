@@ -24,6 +24,12 @@ from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from almanak.gateway.auth import loopback_endpoint
 from almanak.gateway.ethereum import DataError
+from almanak.gateway.http_bounds import (
+    MAX_RESPONSE_BYTES,
+    SUPPORTED_ACCEPT_ENCODING,
+    ResponseTooLarge,
+    read_json,
+)
 from almanak.gateway.hypercore_shapes import RESPONSES, Cloid, Millis
 from almanak.gateway.rate_limits import ProviderLimit
 from almanak.models import Address, Model, refusals
@@ -360,8 +366,13 @@ def document(query, response: httpx.Response) -> JsonValue:
             "unavailable", f"hyperliquid_info: {query.type}: HTTP {response.status_code}"
         )
     try:
-        answer = response.json()
-    except ValueError:
+        answer = read_json(response)
+    except ResponseTooLarge:
+        raise DataError(
+            "malformed",
+            f"hyperliquid_info: {query.type} answer exceeds {MAX_RESPONSE_BYTES} bytes",
+        ) from None
+    except (ValueError, RecursionError):
         raise DataError("malformed", f"hyperliquid_info: {query.type} answer is not JSON") from None
     return matched(query, answer)
 
@@ -379,7 +390,11 @@ class HyperCoreInfo:
 
     def __init__(self, *, model: str | None = None, clock=received_now):
         self.limit = ProviderLimit("hyperliquid")
-        self.client = httpx.Client(timeout=30)
+        self.client = httpx.Client(
+            timeout=30,
+            trust_env=model is None,
+            headers={"Accept-Encoding": SUPPORTED_ACCEPT_ENCODING},
+        )
         self.api = API if model is None else loopback_endpoint(model) + "/info"
         self.clock = clock
 
@@ -387,14 +402,14 @@ class HyperCoreInfo:
         query = request.info
         reservation = self.limit.reserve(reserved_weight(query))
         try:
-            response = self.client.post(
-                self.api, json=body(query), headers={"Content-Type": "application/json"}
-            )
+            with self.client.stream(
+                "POST", self.api, json=body(query), headers={"Content-Type": "application/json"}
+            ) as response:
+                answer = document(query, response)
         except httpx.HTTPError:
             raise DataError(
                 "unavailable", f"hyperliquid_info: {query.type}: request failed"
             ) from None
-        answer = document(query, response)
         if isinstance(answer, list):
             reservation.settle(answered_weight(query, len(answer)))
         return InfoResult(request=request, received_at=self.clock(), result=answer)
@@ -415,26 +430,37 @@ class GatewayInfo:
     def __init__(self, endpoint_url: str, token: str):
         self.endpoint = loopback_endpoint(endpoint_url)
         self.token = token
-        self.client = httpx.Client(timeout=httpx.Timeout(15.0, read=60.0))
+        self.client = httpx.Client(
+            timeout=httpx.Timeout(15.0, read=60.0),
+            trust_env=False,
+            headers={"Accept-Encoding": SUPPORTED_ACCEPT_ENCODING},
+        )
 
     def fetch(self, request: InfoRequest) -> InfoResult:
         try:
-            response = self.client.post(
+            with self.client.stream(
+                "POST",
                 self.endpoint + "/info",
                 content=request.model_dump_json(),
                 headers={
                     "Authorization": "Bearer " + self.token,
                     "Content-Type": "application/json",
                 },
-            )
-            payload = response.json()
-        except (httpx.HTTPError, ValueError):
+            ) as response:
+                status = response.status_code
+                payload = read_json(response)
+        except ResponseTooLarge:
+            raise DataError(
+                "malformed",
+                f"hyperliquid_info: gateway response exceeds {MAX_RESPONSE_BYTES} bytes",
+            ) from None
+        except (httpx.HTTPError, ValueError, RecursionError):
             raise DataError(
                 "gateway_unavailable", "hyperliquid_info: read gateway request failed"
             ) from None
         if not isinstance(payload, dict):
             raise DataError("malformed", "hyperliquid_info: invalid gateway response")
-        if response.status_code != 200:
+        if status != 200:
             kind = payload.get("error", "gateway_error")
             message = payload.get("message", "hyperliquid_info: gateway refused the query")
             raise DataError(str(kind), str(message))
@@ -454,7 +480,7 @@ def answered(request: InfoRequest, result: object) -> InfoResult:
     """The gateway's answer, refused unless it names the query sent and matches its shape."""
     try:
         observed = InfoResult.model_validate_json(json.dumps(result))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         raise DataError("malformed", "hyperliquid_info: invalid gateway response") from None
     if observed.request != request:
         raise DataError("source_mismatch", "hyperliquid_info: gateway answered a different query")

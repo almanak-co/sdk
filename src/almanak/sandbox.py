@@ -9,20 +9,60 @@ from pathlib import Path
 from almanak.worker_policy import SINGLE_THREADED
 
 
+def shared_prefixes() -> frozenset[Path]:
+    """Host-wide prefixes that must never be mounted whole into the strategy sandbox."""
+    candidates = [Path("/usr"), Path("/usr/local"), Path("/opt/homebrew")]
+    try:
+        candidates.append(Path.home() / ".local")
+    except RuntimeError:
+        pass
+    return frozenset(path.resolve() for path in candidates)
+
+
+def narrow_runtime_prefix(prefix: Path) -> tuple[Path, ...]:
+    """Return Python runtime subdirectories when `prefix` is a shared host prefix."""
+    resolved = prefix.resolve()
+    if resolved not in shared_prefixes():
+        return (prefix,)
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    candidates: list[Path] = [
+        prefix / "bin",
+        prefix / "lib" / version,
+        prefix / "lib64" / version,
+        prefix / "include" / version,
+    ]
+    library = python_library_path()
+    if library is not None and library.resolve().is_relative_to(resolved):
+        candidates.append(library)
+    for key in ("stdlib", "platstdlib", "purelib", "platlib"):
+        configured = sysconfig.get_paths().get(key)
+        if configured:
+            candidate = Path(configured)
+            if candidate.resolve().is_relative_to(resolved):
+                candidates.append(candidate)
+    return tuple(dict.fromkeys(path for path in candidates if path.exists()))
+
+
 def readable_paths() -> tuple[Path, ...]:
     # uv can point the venv through a version alias absent from sys.base_prefix.
     # CPython exposes this path at runtime, but typeshed omits the private attribute.
     base_executable = sys._base_executable  # type: ignore[attr-defined]
-    runtime = (
-        sys.prefix,
-        sys.base_prefix,
-        str(Path(base_executable).parent.parent),
-        str(Path(__file__).parent.parent),
+    prefixes = (
+        Path(sys.prefix),
+        Path(sys.base_prefix),
+        Path(base_executable).parent.parent,
     )
+    runtime: list[Path] = []
+    for prefix in prefixes:
+        if prefix.exists():
+            runtime.extend(narrow_runtime_prefix(prefix))
+    runtime.append(Path(__file__).parent.parent)
     system: tuple[str, ...] = ("/System", "/usr/lib", "/usr/share")
     if sys.platform == "linux":
         system = ("/usr/lib", "/usr/lib64", "/lib", "/lib64")
-    return tuple(Path(path) for path in (*runtime, *system) if Path(path).exists())
+    return tuple(
+        dict.fromkeys(path for path in (*runtime, *(Path(s) for s in system)) if path.exists())
+    )
 
 
 def python_library_path() -> Path | None:
@@ -99,19 +139,31 @@ def linux_command(readable: tuple[Path, ...]) -> list[str]:
     return [*command, "--remount-ro", "/", "--", sys.executable]
 
 
+def macos_ancestors(paths: tuple[Path, ...]) -> tuple[Path, ...]:
+    ancestors: set[Path] = set()
+    for path in paths:
+        for parent in path.parents:
+            if parent != Path("/"):
+                ancestors.add(parent)
+    return tuple(sorted(ancestors))
+
+
 def macos_command(readable: tuple[Path, ...]) -> list[str]:
-    read_rules = " ".join(
-        "(subpath " + json.dumps(str(Path(path).resolve())) + ")" for path in readable
+    resolved = tuple(dict.fromkeys(Path(path).resolve() for path in readable))
+    read_rules = " ".join("(subpath " + json.dumps(str(path)) + ")" for path in resolved)
+    ancestor_rules = " ".join(
+        "(literal " + json.dumps(str(path)) + ")" for path in macos_ancestors(resolved)
     )
+    metadata_rules = " ".join(part for part in (read_rules, ancestor_rules) if part)
     executable = json.dumps(str(Path(sys.executable).resolve()))
     policy = f"""(version 1)
 (deny default)
 (allow process-exec (literal {executable}))
-(allow file-read-metadata)
+(allow file-read-metadata {metadata_rules} (literal "/")
+    (literal "/dev") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))
 (allow file-read* {read_rules} (literal "/")
     (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))
 (allow file-write-data (literal "/dev/null"))
 (allow sysctl-read)
-(allow mach-lookup)
 """
     return ["/usr/bin/sandbox-exec", "-p", policy, sys.executable]

@@ -107,3 +107,44 @@ def test_the_client_posts_only_the_fixed_query(monkeypatch):
     with pytest.raises(DataError, match="morpho_api: request failed"):
         api.fetch(MorphoMarkets(chain=BASE, loan=USDC))
     api.close()
+
+
+def test_morpho_api_refuses_oversized_and_deeply_nested_json(monkeypatch):
+    from almanak.gateway import http_bounds
+
+    deep = "[" * 10_000 + "]" * 10_000
+    with pytest.raises(DataError) as nested_200:
+        document(respond(200, text=deep))
+    assert nested_200.value.kind == "malformed"
+    with pytest.raises(DataError, match="^morpho_api: HTTP 400$"):
+        document(respond(400, text=deep))
+
+    class HugeStream(httpx.SyncByteStream):
+        def __init__(self):
+            self.yielded = 0
+
+        def __iter__(self):
+            for _ in range(100):
+                self.yielded += 1
+                yield b"a" * 4096
+
+    monkeypatch.setattr(http_bounds, "MAX_RESPONSE_BYTES", 8192)
+    monkeypatch.setattr(morpho_lookup, "MAX_RESPONSE_BYTES", 8192)
+    stream = HugeStream()
+    api = MorphoApi()
+    api.client = httpx.Client(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=stream))
+    )
+    with pytest.raises(DataError) as large:
+        api.fetch(MorphoMarkets(chain=BASE, loan=USDC))
+    assert large.value.kind == "malformed"
+    assert stream.yielded < 10
+
+    stream_400 = HugeStream()
+    api.client = httpx.Client(
+        transport=httpx.MockTransport(lambda _: httpx.Response(400, stream=stream_400))
+    )
+    with pytest.raises(DataError, match="^morpho_api: HTTP 400$"):
+        api.fetch(MorphoMarkets(chain=BASE, loan=USDC))
+    assert stream_400.yielded < 10
+    api.close()
