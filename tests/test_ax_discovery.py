@@ -1383,3 +1383,80 @@ def test_v4_pool_keeps_bounded_fee_when_display_name_is_omitted():
     assert selection.fee == 500
     assert selection.tick_spacing == 10
     assert ax_discovery.key_id(selection.chain, selection.key) == identifier
+
+
+def test_discovery_reexports_token_resolve_and_dex_pools_modules():
+    from almanak import ax_dex_pools, ax_token_resolve
+
+    for name in (
+        "UNLISTED",
+        "TRUNCATED",
+        "resolve",
+        "token_rows",
+        "symbol_key",
+        "onchain_symbol",
+        "searched_tokens",
+        "token_details",
+        "token_report",
+        "onchain_token",
+        "recommended",
+        "confirmed",
+    ):
+        assert getattr(ax_discovery, name) is getattr(ax_token_resolve, name)
+
+    for name in (
+        "INCOMPLETE",
+        "NOT_INDEXED",
+        "PoolQuery",
+        "dex_pools",
+        "pool_report",
+        "token_pools",
+        "listed_tokens",
+        "wanted",
+        "held",
+        "wraps_native",
+        "wrapped_native",
+        "pool_status",
+        "traded",
+        "unmatched",
+        "verify",
+        "factory_connector",
+        "reviewed_factories",
+        "verify_resolved",
+        "verify_v3",
+        "verify_v4",
+        "hook_report",
+        "V4_INITIALIZE",
+        "initialized_key",
+        "without_selection",
+        "v4_selection",
+        "currency",
+    ):
+        assert getattr(ax_discovery, name) is getattr(ax_dex_pools, name)
+
+    with pytest.raises(AttributeError):
+        _ = ax_discovery.not_a_discovery_export
+
+
+def test_direct_module_monkeypatch_on_ax_dex_pools_takes_effect(monkeypatch):
+    from almanak import ax_dex_pools
+
+    seen = []
+
+    def fake_read(reader, connector, request, block, depth_bps):
+        seen.append((connector, request.pool, depth_bps))
+        return {
+            "support": "verified",
+            "resolution": {"selection": {"pool": request.pool}, "pool": request.pool} | PAIR,
+            "price": None,
+        }
+
+    monkeypatch.setattr(ax_dex_pools, "read_pool_state", fake_read)
+    report = ax_dex_pools.dex_pools(
+        Lookups({"token_pools": [[pool_row(POOL, "uniswap-v3-base", WETH, USDC)]]}),
+        None,
+        BLOCK,
+        query(),
+    )
+    assert seen == [("uniswap_v3", POOL, None)]
+    assert report["pools"][0]["status"] == "verified"
