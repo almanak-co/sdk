@@ -4,6 +4,7 @@ from eth_utils import keccak
 
 from almanak.gateway.ethereum import DataError
 from almanak.gateway.permission_models import ContractIdentity
+from almanak.gateway.request_scope import once
 
 
 def immutable_words(code, slots):
@@ -72,14 +73,22 @@ def code_summary(raw):
     return {"code_length": len(code), "code_hash": "0x" + keccak(code).hex()}
 
 
-def read_matching_code(reader, address, block, candidates):
-    if block.chain != reader.chain or block != reader._pinned:
-        roles = "/".join(name for name, _ in candidates)
-        raise DataError(
-            "block_mismatch",
-            f"revision checks require the reader's pinned block: {roles} {address} "
-            f"checked at {describe(block)}, reader pinned {describe(reader._pinned)}",
+def revisions_key(candidates):
+    return tuple(
+        (
+            name,
+            expected["runtime_length"],
+            expected["normalized_code_hash"],
+            tuple(
+                (slot, tuple((ref["start"], ref["length"]) for ref in refs))
+                for slot, refs in sorted(expected["immutables"].items())
+            ),
         )
+        for name, expected in candidates
+    )
+
+
+def _read_matching_code(reader, address, block, candidates):
     raw = reader._rpc("eth_getCode", [address, {"blockHash": block.hash, "requireCanonical": True}])
     try:
         name, values = matching_revision(raw, candidates)
@@ -97,3 +106,18 @@ def read_matching_code(reader, address, block, candidates):
         address=address, code_hash="0x" + keccak(bytes.fromhex(raw[2:])).hex()
     )
     return name, values, identity
+
+
+def read_matching_code(reader, address, block, candidates):
+    if block.chain != reader.chain or block != reader._pinned:
+        roles = "/".join(name for name, _ in candidates)
+        raise DataError(
+            "block_mismatch",
+            f"revision checks require the reader's pinned block: {roles} {address} "
+            f"checked at {describe(block)}, reader pinned {describe(reader._pinned)}",
+        )
+    key = ("evm_revision", reader.chain, block.hash, address, revisions_key(candidates))
+    name, values, identity = once(
+        key, lambda: _read_matching_code(reader, address, block, candidates)
+    )
+    return name, dict(values), identity

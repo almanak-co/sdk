@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from itertools import count
 from time import monotonic, sleep
-from typing import Any, Self
+from typing import Any, NamedTuple, Self
 
 import httpx
 from eth_abi import decode, encode
@@ -442,6 +442,54 @@ def member_result(method: str, payload: dict, *, allow_none: bool = False) -> An
     if "result" not in payload or (payload["result"] is None and not allow_none):
         raise DataError("unavailable", f"{method}: requested data is unavailable")
     return payload["result"]
+
+
+class EthCall(NamedTuple):
+    to: str
+    signature: str
+    inputs: Sequence[str] = ()
+    args: Sequence[Any] = ()
+    outputs: Sequence[str] = ("uint256",)
+
+
+def encode_call(
+    to: str,
+    signature: str,
+    inputs: Sequence[str] = (),
+    args: Sequence[Any] = (),
+) -> dict[str, str]:
+    data = keccak(text=signature)[:4] + encode(inputs, args)
+    return {"to": address(to), "data": "0x" + data.hex()}
+
+
+def decode_call(signature: str, outputs: Sequence[str], raw: Any) -> tuple[Any, ...]:
+    try:
+        if not isinstance(raw, str) or not raw.startswith("0x"):
+            raise ValueError("invalid bytes")
+        encoded = bytes.fromhex(raw[2:])
+        decoded = decode(outputs, encoded)
+        if encode(outputs, decoded) != encoded:
+            raise ValueError("noncanonical ABI result")
+    except Exception:
+        # Distinct from envelope "malformed": the provider answered, but the
+        # contract's return data does not decode as the requested ABI.
+        raise DataError("abi", f"{signature}: invalid ABI response") from None
+    return decoded
+
+
+def encode_calls(calls: Sequence[EthCall], block: Block) -> list[tuple[str, list[Any]]]:
+    selector = {"blockHash": block.hash, "requireCanonical": True}
+    return [
+        ("eth_call", [encode_call(call.to, call.signature, call.inputs, call.args), selector])
+        for call in calls
+    ]
+
+
+def decode_calls(calls: Sequence[EthCall], raw_results: Sequence[Any]) -> list[tuple[Any, ...]]:
+    return [
+        decode_call(call.signature, call.outputs, raw)
+        for call, raw in zip(calls, raw_results, strict=True)
+    ]
 
 
 class EthereumReader:
@@ -885,6 +933,20 @@ class EthereumReader:
         except (KeyError, TypeError, ValueError):
             raise DataError("malformed", "block header is incomplete or invalid") from None
 
+    def _require_pinned(self, block: Block, label: str) -> None:
+        self.verify_chain()
+        if block.chain != self.chain:
+            raise DataError("chain_mismatch", "block belongs to another chain/environment")
+        if block != self._pinned:
+            pinned = (
+                f"{self._pinned.number} ({self._pinned.hash})" if self._pinned is not None else None
+            )
+            raise DataError(
+                "block_mismatch",
+                f"pin this block through the reader before using it: {label} "
+                f"at block {block.number} ({block.hash}), reader pinned block {pinned}",
+            )
+
     def call(
         self,
         to: str,
@@ -896,39 +958,32 @@ class EthereumReader:
         outputs: Sequence[str] = ("uint256",),
         rpc: Callable[[str, list[Any]], Any] | None = None,
     ) -> tuple[Any, ...]:
-        self.verify_chain()
-        if block.chain != self.chain:
-            raise DataError("chain_mismatch", "block belongs to another chain/environment")
-        if block != self._pinned:
-            pinned = (
-                f"{self._pinned.number} ({self._pinned.hash})" if self._pinned is not None else None
-            )
-            raise DataError(
-                "block_mismatch",
-                f"pin this block through the reader before using it: {signature} on {to} "
-                f"at block {block.number} ({block.hash}), reader pinned block {pinned}",
-            )
-        target = address(to)
-        data = keccak(text=signature)[:4] + encode(inputs, args)
+        self._require_pinned(block, f"{signature} on {to}")
         raw = (rpc or self._rpc)(
             "eth_call",
             [
-                {"to": target, "data": "0x" + data.hex()},
+                encode_call(to, signature, inputs, args),
                 {"blockHash": block.hash, "requireCanonical": True},
             ],
         )
-        try:
-            if not isinstance(raw, str) or not raw.startswith("0x"):
-                raise ValueError("invalid bytes")
-            encoded = bytes.fromhex(raw[2:])
-            decoded = decode(outputs, encoded)
-            if encode(outputs, decoded) != encoded:
-                raise ValueError("noncanonical ABI result")
-        except Exception:
-            # Distinct from envelope "malformed": the provider answered, but the
-            # contract's return data does not decode as the requested ABI.
-            raise DataError("abi", f"{signature}: invalid ABI response") from None
-        return decoded
+        return decode_call(signature, outputs, raw)
+
+    def batch_calls(
+        self,
+        calls: Sequence[EthCall],
+        block: Block,
+        *,
+        chunk_size: int = DEFAULT_BATCH_SIZE,
+        in_flight: int = DEFAULT_BATCH_IN_FLIGHT,
+    ) -> list[tuple[Any, ...]]:
+        """Execute pinned ABI-encoded `eth_call` reads in bounded JSON-RPC batches."""
+        if not calls:
+            return []
+        self._require_pinned(block, f"{calls[0].signature} on {calls[0].to}")
+        raw = self.batch_many(
+            encode_calls(calls, block), chunk_size=chunk_size, in_flight=in_flight
+        )
+        return decode_calls(calls, raw)
 
     def asset(self, token: AssetType, block: Block) -> Asset:
         if not isinstance(token, AssetType):

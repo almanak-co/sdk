@@ -217,26 +217,16 @@ def snapshot(backend, name, block, reference=None, *, quotes=True, residual=Fals
 
     verify(config, pool.currency0)
     verify(config, pool.currency1)
-    native = int(
-        reader._rpc(
-            "eth_getBalance",
-            [profile.submitter.address, {"blockHash": block.hash, "requireCanonical": True}],
-        ),
-        16,
+    native, wallet0, wallet1, observed_allowances = account_state(
+        reader, target, profile.submitter, block
     )
     return Snapshot(
         target=target,
         pool=pool,
         owned=owned,
-        wallet0=AssetAmount(
-            asset=target.assets[0],
-            amount=reads.wallet_balance(reader, target, target.assets[0], block),
-        ),
-        wallet1=AssetAmount(
-            asset=target.assets[1],
-            amount=reads.wallet_balance(reader, target, target.assets[1], block),
-        ),
-        allowances=allowances(reader, target, block),
+        wallet0=wallet0,
+        wallet1=wallet1,
+        allowances=observed_allowances,
         native_balance=AssetAmount(asset=config.allocation(name).native_asset, amount=native),
         payer=profile.submitter,
         quotes_included=quotes,
@@ -244,6 +234,76 @@ def snapshot(backend, name, block, reference=None, *, quotes=True, residual=Fals
         **observed_terms(reader, target.pool, block, live=True),
         **snapshot_quotes(reader, config, owned, pool, quotes, residual),
     )
+
+
+def account_state(reader, target, submitter, block):
+    """Read payer native balance, fund token balances and ERC-20/Permit2 allowances in one batch."""
+    selector = {"blockHash": block.hash, "requireCanonical": True}
+    if not (hasattr(reader, "batch_many") and hasattr(reader, "batch_calls")):
+        native = int(reader._rpc("eth_getBalance", [submitter.address, selector]), 16)
+        wallets = tuple(
+            AssetAmount(asset=asset, amount=reads.wallet_balance(reader, target, asset, block))
+            for asset in target.assets
+        )
+        return native, wallets[0], wallets[1], allowances(reader, target, block)
+    from almanak.gateway.ethereum import EthCall, decode_calls, encode_calls
+
+    reader._require_pinned(block, f"balanceOf(address) on {target.assets[0].reference}")
+    spenders = (target.contracts.router, target.contracts.position_manager)
+    abi_calls = [
+        *(
+            EthCall(asset.reference, "balanceOf(address)", ("address",), (target.fund.address,))
+            for asset in target.assets
+        ),
+        *(
+            call
+            for asset in target.assets
+            for call in (
+                EthCall(
+                    asset.reference,
+                    "allowance(address,address)",
+                    ("address", "address"),
+                    (target.fund.address, target.contracts.permit2),
+                ),
+                *(
+                    EthCall(
+                        target.contracts.permit2,
+                        "allowance(address,address,address)",
+                        ("address", "address", "address"),
+                        (target.fund.address, asset.reference, spender),
+                        ("uint160", "uint48", "uint48"),
+                    )
+                    for spender in spenders
+                ),
+            )
+        ),
+    ]
+    raw = reader.batch_many(
+        [("eth_getBalance", [submitter.address, selector]), *encode_calls(abi_calls, block)]
+    )
+    decoded = decode_calls(abi_calls, raw[1:])
+    wallet0 = AssetAmount(asset=target.assets[0], amount=decoded[0][0])
+    wallet1 = AssetAmount(asset=target.assets[1], amount=decoded[1][0])
+    observed = []
+    offset = 2
+    for asset in target.assets:
+        observed.append(
+            Allowance(asset=asset, spender=target.contracts.permit2, amount=decoded[offset][0])
+        )
+        offset += 1
+        for spender in spenders:
+            amount, expiration, nonce = decoded[offset]
+            observed.append(
+                Allowance(
+                    asset=asset,
+                    spender=spender,
+                    amount=amount,
+                    expiration=expiration,
+                    nonce=nonce,
+                )
+            )
+            offset += 1
+    return int(raw[0], 16), wallet0, wallet1, tuple(observed)
 
 
 def snapshot_quotes(reader, config, owned, pool, quotes, residual):

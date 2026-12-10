@@ -32,7 +32,7 @@ def dispatch_chain(service, method, request, db, state):
     scoped = copy(service)
     scoped.route_chain = chain
     scoped.backend = backend_for(service.backend, chain)
-    scoped.check_execution_authority(method, local)
+    scoped.check_execution_authority(method, local, authorize_broadcast=False)
     if method == "update":
         return record_chain_update(scoped, request, db, state)
     if method in ("family", "broadcast"):
