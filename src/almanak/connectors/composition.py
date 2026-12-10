@@ -28,23 +28,13 @@ CONNECTOR_IDS = (
 )
 
 
-def connector_for(config):
-    from almanak.configuration.composed import Parameters as ComposedParameters
-    from almanak.configuration.parameter_codec import AuthorBase
-    from almanak.connectors.composed.fork import ForkConfig as ComposedForkConfig
-
-    if isinstance(config, (ComposedParameters, ComposedForkConfig)):
-        from almanak.connectors.composed.connector import connector as composed
-
-        return composed()
-
-    if isinstance(config, AuthorBase):
-        return connector_from_wire({"connector": config.connector})
-
+def config_bindings():
     from almanak.connectors.aave_v3.fork import ForkConfig as AaveV3ForkConfig
     from almanak.connectors.aave_v3.models import Parameters as AaveV3Parameters
     from almanak.connectors.aave_v4.fork import ForkConfig as AaveForkConfig
     from almanak.connectors.aave_v4.models import LendingParameters
+    from almanak.connectors.across.fork import ForkConfig as AcrossForkConfig
+    from almanak.connectors.across.models import Parameters as AcrossParameters
     from almanak.connectors.aerodrome.fork import ForkConfig as AerodromeForkConfig
     from almanak.connectors.aerodrome.models import Parameters as AerodromeParameters
     from almanak.connectors.aerodrome_slipstream.fork import ForkConfig as SlipstreamForkConfig
@@ -68,78 +58,44 @@ def connector_for(config):
     from almanak.connectors.uniswap_v4.fork import ForkConfig as UniswapForkConfig
     from almanak.connectors.uniswap_v4.models import Parameters
 
-    if isinstance(config, (GMXParameters, GMXForkConfig)):
-        from almanak.connectors.gmx_v2.connector import connector as gmx
+    return (
+        ((GMXParameters, GMXForkConfig), "gmx_v2"),
+        ((HyperliquidParameters, HyperliquidForkConfig), "hyperliquid"),
+        ((AcrossParameters, AcrossForkConfig), "across"),
+        ((CurveParameters, CurveForkConfig), "curve"),
+        ((MorphoParameters, MorphoForkConfig), "morpho_blue"),
+        ((CompoundParameters, CompoundForkConfig), "compound_v3"),
+        ((AerodromeParameters, AerodromeForkConfig), "aerodrome"),
+        ((SlipstreamParameters, SlipstreamForkConfig), "aerodrome_slipstream"),
+        ((PancakeParameters, PancakeForkConfig), "pancakeswap_v3"),
+        ((SparkParameters, SparkForkConfig), "sparklend"),
+        ((UniswapV3Parameters, UniswapV3ForkConfig), "uniswap_v3"),
+        ((AaveV3Parameters, AaveV3ForkConfig), "aave_v3"),
+        ((LendingParameters, AaveForkConfig), "aave_v4"),
+        ((Parameters, UniswapForkConfig), "uniswap_v4"),
+    )
 
-        return gmx()
 
-    if isinstance(config, (HyperliquidParameters, HyperliquidForkConfig)):
-        from almanak.connectors.hyperliquid.connector import connector as hyperliquid
-
-        return hyperliquid()
-
-    from almanak.connectors.across.fork import ForkConfig as AcrossForkConfig
-    from almanak.connectors.across.models import Parameters as AcrossParameters
-
-    if isinstance(config, (AcrossParameters, AcrossForkConfig)):
-        from almanak.connectors.across.connector import connector as across
-
-        return across()
-
-    if isinstance(config, (CurveParameters, CurveForkConfig)):
-        from almanak.connectors.curve.connector import connector as curve
-
-        return curve()
-
-    if isinstance(config, (MorphoParameters, MorphoForkConfig)):
-        from almanak.connectors.morpho_blue.connector import connector as morpho
-
-        return morpho()
-
-    if isinstance(config, (CompoundParameters, CompoundForkConfig)):
-        from almanak.connectors.compound_v3.connector import connector as compound
-
-        return compound()
-
-    if isinstance(config, (AerodromeParameters, AerodromeForkConfig)):
-        from almanak.connectors.aerodrome.connector import connector as aerodrome
-
-        return aerodrome()
-
-    if isinstance(config, (SlipstreamParameters, SlipstreamForkConfig)):
-        from almanak.connectors.aerodrome_slipstream.connector import connector as slipstream
-
-        return slipstream()
-
-    if isinstance(config, (PancakeParameters, PancakeForkConfig)):
-        from almanak.connectors.pancakeswap_v3.connector import connector as pancake
-
-        return pancake()
-
-    if isinstance(config, (SparkParameters, SparkForkConfig)):
-        from almanak.connectors.sparklend.connector import connector as sparklend
-
-        return sparklend()
-
-    if isinstance(config, (UniswapV3Parameters, UniswapV3ForkConfig)):
-        from almanak.connectors.uniswap_v3.connector import connector as uniswap_v3
-
-        return uniswap_v3()
-
-    if isinstance(config, (AaveV3Parameters, AaveV3ForkConfig)):
-        from almanak.connectors.aave_v3.connector import connector as aave_v3
-
-        return aave_v3()
-
-    if isinstance(config, (LendingParameters, AaveForkConfig)):
-        from almanak.connectors.aave_v4.connector import connector as aave
-
-        return aave()
-    if isinstance(config, (Parameters, UniswapForkConfig)):
-        from almanak.connectors.uniswap_v4.connector import connector as uniswap
-
-        return uniswap()
+def config_connector_name(config) -> str:
+    for types, name in config_bindings():
+        if isinstance(config, types):
+            return name
     raise ValueError("no trusted connector binding for the supplied configuration")
+
+
+def connector_for(config):
+    from almanak.configuration.composed import Parameters as ComposedParameters
+    from almanak.configuration.parameter_codec import AuthorBase
+    from almanak.connectors.composed.fork import ForkConfig as ComposedForkConfig
+    from almanak.connectors.wrapped_native.models import Config as WrappedNativeConfig
+
+    if isinstance(config, (ComposedParameters, ComposedForkConfig)):
+        return connector_from_wire({"connector": None})
+    if isinstance(config, WrappedNativeConfig):
+        return connector_from_wire({"connector": "wrapped_native"})
+    if isinstance(config, AuthorBase):
+        return connector_from_wire({"connector": config.connector})
+    return connector_from_wire({"connector": config_connector_name(config)})
 
 
 def connector_from_wire(config):
@@ -148,6 +104,10 @@ def connector_from_wire(config):
         from almanak.connectors.composed.connector import connector as composed
 
         return composed()
+    if kind == "wrapped_native":
+        from almanak.connectors.wrapped_native.connector import connector as wrapped_native
+
+        return wrapped_native()
     if kind not in tuple(map(str, CONNECTOR_IDS)):
         raise ValueError("unsupported connector discriminator")
     if kind == "across":
