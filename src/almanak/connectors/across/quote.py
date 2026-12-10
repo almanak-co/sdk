@@ -18,7 +18,11 @@ from almanak.connectors.across.domain import Decimals, Target, Uint32, Uint256, 
 from almanak.gateway.environments import is_fork
 from almanak.gateway.ethereum import DataError
 from almanak.gateway.evm import chain_number
-from almanak.gateway.http_bounds import ResponseTooLarge, read_bounded
+from almanak.gateway.http_bounds import (
+    SUPPORTED_ACCEPT_ENCODING,
+    ResponseTooLarge,
+    read_bounded,
+)
 from almanak.models import ZERO_ADDRESS, Address, Model
 
 API = "https://app.across.to/api/suggested-fees"
@@ -121,6 +125,8 @@ def answer(response: httpx.Response) -> dict:
         raise DataError(
             "malformed", f"{SOURCE}: the quote exceeds {MAX_ANSWER_BYTES} bytes"
         ) from None
+    except httpx.DecodingError:
+        raise DataError("malformed", f"{SOURCE}: the quote has an unreadable encoding") from None
     try:
         body = json.loads(content, parse_constant=non_finite)
     except (ValueError, RecursionError):
@@ -139,7 +145,7 @@ def too_low(response: httpx.Response) -> bool:
         return False
     try:
         body = json.loads(read_bounded(response, MAX_ANSWER_BYTES))
-    except (ResponseTooLarge, ValueError, RecursionError):
+    except (ResponseTooLarge, httpx.DecodingError, ValueError, RecursionError):
         return False
     return isinstance(body, dict) and body.get("code") == TOO_LOW_CODE
 
@@ -244,10 +250,17 @@ class HttpTransport:
 
     def get(self, target: Target, amount: int, block_timestamp: int) -> httpx.Response:
         key = self.api_key or os.environ.get(API_KEY_ENV) or None
-        client = self.client or httpx.Client(timeout=TIMEOUT_SECONDS, trust_env=False)
+        client = self.client or httpx.Client(
+            timeout=TIMEOUT_SECONDS,
+            trust_env=False,
+            headers={"Accept-Encoding": SUPPORTED_ACCEPT_ENCODING},
+        )
         try:
             with client.stream(
-                "GET", API, params=request(target, amount), headers=headers(key)
+                "GET",
+                API,
+                params=request(target, amount),
+                headers={"Accept-Encoding": SUPPORTED_ACCEPT_ENCODING, **headers(key)},
             ) as response:
                 return bounded_response(response)
         except httpx.HTTPError as error:

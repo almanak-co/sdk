@@ -24,7 +24,12 @@ from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from almanak.gateway.auth import loopback_endpoint
 from almanak.gateway.ethereum import DataError
-from almanak.gateway.http_bounds import MAX_RESPONSE_BYTES, ResponseTooLarge, read_json
+from almanak.gateway.http_bounds import (
+    MAX_RESPONSE_BYTES,
+    SUPPORTED_ACCEPT_ENCODING,
+    ResponseTooLarge,
+    read_json,
+)
 from almanak.gateway.hypercore_shapes import RESPONSES, Cloid, Millis
 from almanak.gateway.rate_limits import ProviderLimit
 from almanak.models import Address, Model, refusals
@@ -385,7 +390,11 @@ class HyperCoreInfo:
 
     def __init__(self, *, model: str | None = None, clock=received_now):
         self.limit = ProviderLimit("hyperliquid")
-        self.client = httpx.Client(timeout=30, trust_env=model is None)
+        self.client = httpx.Client(
+            timeout=30,
+            trust_env=model is None,
+            headers={"Accept-Encoding": SUPPORTED_ACCEPT_ENCODING},
+        )
         self.api = API if model is None else loopback_endpoint(model) + "/info"
         self.clock = clock
 
@@ -421,7 +430,11 @@ class GatewayInfo:
     def __init__(self, endpoint_url: str, token: str):
         self.endpoint = loopback_endpoint(endpoint_url)
         self.token = token
-        self.client = httpx.Client(timeout=httpx.Timeout(15.0, read=60.0), trust_env=False)
+        self.client = httpx.Client(
+            timeout=httpx.Timeout(15.0, read=60.0),
+            trust_env=False,
+            headers={"Accept-Encoding": SUPPORTED_ACCEPT_ENCODING},
+        )
 
     def fetch(self, request: InfoRequest) -> InfoResult:
         try:

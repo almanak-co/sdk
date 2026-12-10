@@ -23,7 +23,12 @@ from pydantic import Field, JsonValue
 from almanak.caip import ChainId
 from almanak.gateway.auth import loopback_endpoint
 from almanak.gateway.ethereum import DataError
-from almanak.gateway.http_bounds import MAX_RESPONSE_BYTES, ResponseTooLarge, read_json
+from almanak.gateway.http_bounds import (
+    MAX_RESPONSE_BYTES,
+    SUPPORTED_ACCEPT_ENCODING,
+    ResponseTooLarge,
+    read_json,
+)
 from almanak.gateway.morpho_lookup import MorphoApi, MorphoMarkets
 from almanak.gateway.rate_limits import ProviderLimit
 from almanak.models import Address, Model
@@ -142,9 +147,15 @@ class OnchainLookups:
         key = dotenv_values(env_file, interpolate=False).get(KEY_VARIABLE)
         if not key:
             raise ValueError(f"{KEY_VARIABLE} is required in the selected env file")
-        self.headers = {"x-cg-pro-api-key": key, "Accept": "application/json"}
+        self.headers = {
+            "x-cg-pro-api-key": key,
+            "Accept": "application/json",
+            "Accept-Encoding": SUPPORTED_ACCEPT_ENCODING,
+        }
         self.limit = ProviderLimit("coingecko")
-        self.client = httpx.Client(timeout=30)
+        self.client = httpx.Client(
+            timeout=30, headers={"Accept-Encoding": SUPPORTED_ACCEPT_ENCODING}
+        )
 
     def fetch(self, request: LookupRequest) -> LookupResult:
         path, params = endpoint(request.lookup)
@@ -236,7 +247,11 @@ class GatewayLookups:
     def __init__(self, endpoint_url: str, token: str):
         self.endpoint = loopback_endpoint(endpoint_url)
         self.token = token
-        self.client = httpx.Client(timeout=httpx.Timeout(15.0, read=60.0), trust_env=False)
+        self.client = httpx.Client(
+            timeout=httpx.Timeout(15.0, read=60.0),
+            trust_env=False,
+            headers={"Accept-Encoding": SUPPORTED_ACCEPT_ENCODING},
+        )
 
     def fetch(self, request: LookupRequest) -> LookupResult:
         try:

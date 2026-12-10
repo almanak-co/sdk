@@ -19,7 +19,12 @@ from pydantic import Field, JsonValue, field_validator
 
 from almanak.caip import ChainId
 from almanak.gateway.ethereum import DataError
-from almanak.gateway.http_bounds import MAX_RESPONSE_BYTES, ResponseTooLarge, read_json
+from almanak.gateway.http_bounds import (
+    MAX_RESPONSE_BYTES,
+    SUPPORTED_ACCEPT_ENCODING,
+    ResponseTooLarge,
+    read_json,
+)
 from almanak.gateway.rate_limits import ProviderLimit
 from almanak.models import Address, Model
 
@@ -164,7 +169,9 @@ class MorphoApi:
 
     def __init__(self):
         self.limit = ProviderLimit("morpho")
-        self.client = httpx.Client(timeout=30)
+        self.client = httpx.Client(
+            timeout=30, headers={"Accept-Encoding": SUPPORTED_ACCEPT_ENCODING}
+        )
 
     def fetch(self, lookup: MorphoMarkets) -> JsonValue:
         self.limit.admit()
@@ -173,7 +180,10 @@ class MorphoApi:
                 "POST",
                 API,
                 json={"query": QUERY, "variables": variables(lookup)},
-                headers={"Accept": "application/json"},
+                headers={
+                    "Accept": "application/json",
+                    "Accept-Encoding": SUPPORTED_ACCEPT_ENCODING,
+                },
             ) as response:
                 return document(response)
         except httpx.HTTPError:

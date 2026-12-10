@@ -68,6 +68,17 @@ def test_write_private_preserves_owner_read_under_restrictive_umask(tmp_path):
     assert read_token(restricted) == "c" * 64
 
 
+def test_write_private_unlinks_new_file_when_fchmod_fails(tmp_path, monkeypatch):
+    def fail_fchmod(_fd, _mode):
+        raise PermissionError("simulated fchmod failure")
+
+    monkeypatch.setattr(os, "fchmod", fail_fchmod)
+    target = tmp_path / "cleanup.token"
+    with pytest.raises(PermissionError, match="simulated fchmod failure"):
+        write_private(target, "d" * 64)
+    assert not target.exists()
+
+
 def test_backtest_cli_provision_creates_token_atomically(tmp_path, monkeypatch):
     opened = record_opens(monkeypatch)
     monkeypatch.setattr(

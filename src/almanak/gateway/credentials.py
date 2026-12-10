@@ -70,6 +70,10 @@ def write_private(path, contents: str, *, dir_fd=None, opened=lambda: None):
         # ever exposing group or other permissions.
         os.fchmod(descriptor, 0o600)
     except BaseException:
+        try:
+            os.unlink(path, dir_fd=dir_fd)
+        except OSError:
+            pass
         os.close(descriptor)
         raise
     opened()

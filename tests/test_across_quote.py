@@ -335,3 +335,21 @@ def test_streaming_quote_stops_early_and_catches_deeply_nested_json(monkeypatch)
         fetch(client=client(lambda _: httpx.Response(400, text="{}")))
     assert nested_400.value.kind == "quote_refused"
     assert venue.too_low(httpx.Response(400, text="{}")) is False
+
+
+def test_corrupt_compressed_quote_is_reported_as_vendor_error_and_negotiates_supported_encodings():
+    seen_headers = {}
+
+    class BadGzipStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"not-valid-gzip"
+
+    def handler(req):
+        seen_headers.update(req.headers)
+        return httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=BadGzipStream())
+
+    with pytest.raises(DataError) as error:
+        fetch(client=client(handler))
+    assert error.value.kind == "quote_unavailable"
+    assert "DecodingError" in str(error.value)
+    assert seen_headers.get("accept-encoding") == "gzip, deflate"

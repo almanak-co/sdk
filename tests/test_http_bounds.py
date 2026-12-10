@@ -124,7 +124,7 @@ def test_corrupt_unsupported_and_oversized_raw_compressed_streams_fail_closed():
     )
     with httpx.Client(transport=bad_gzip) as client:
         with client.stream("GET", "https://example.invalid") as response:
-            with pytest.raises(ValueError, match="corrupt compressed response"):
+            with pytest.raises(httpx.DecodingError, match="corrupt compressed response"):
                 read_bounded(response, limit=1024)
 
     unsupported = httpx.MockTransport(
@@ -134,7 +134,7 @@ def test_corrupt_unsupported_and_oversized_raw_compressed_streams_fail_closed():
     )
     with httpx.Client(transport=unsupported) as client:
         with client.stream("GET", "https://example.invalid") as response:
-            with pytest.raises(ValueError, match="unsupported content-encoding"):
+            with pytest.raises(httpx.DecodingError, match="unsupported content-encoding"):
                 read_bounded(response, limit=1024)
 
     huge_raw = httpx.MockTransport(

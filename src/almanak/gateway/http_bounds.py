@@ -8,6 +8,7 @@ import httpx
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 CHUNK_BYTES = 16_384
+SUPPORTED_ACCEPT_ENCODING = "gzip, deflate"
 
 
 class ResponseTooLarge(ValueError):
@@ -84,7 +85,7 @@ def _read_zlib(response: httpx.Response, encoding: str, cap: int) -> bytes:
             raise ResponseTooLarge(f"response exceeds {cap} bytes")
         chunks.extend(tail)
     except zlib.error:
-        raise ValueError("corrupt compressed response") from None
+        raise httpx.DecodingError("corrupt compressed response") from None
     return bytes(chunks)
 
 
@@ -103,7 +104,7 @@ def read_bounded(response: httpx.Response, limit: int | None = None) -> bytes:
         return _read_raw(response, cap)
     if len(encodings) == 1 and encodings[0] in ("gzip", "x-gzip", "deflate"):
         return _read_zlib(response, encodings[0], cap)
-    raise ValueError(f"unsupported content-encoding: {', '.join(encodings)}")
+    raise httpx.DecodingError(f"unsupported content-encoding: {', '.join(encodings)}")
 
 
 def read_json(

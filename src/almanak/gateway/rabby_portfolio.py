@@ -23,7 +23,12 @@ import httpx
 
 from almanak.caip import ChainId
 from almanak.gateway.ethereum import DataError
-from almanak.gateway.http_bounds import MAX_RESPONSE_BYTES, ResponseTooLarge, read_json
+from almanak.gateway.http_bounds import (
+    MAX_RESPONSE_BYTES,
+    SUPPORTED_ACCEPT_ENCODING,
+    ResponseTooLarge,
+    read_json,
+)
 from almanak.models import address
 
 API = "https://api.rabby.io"
@@ -94,7 +99,12 @@ class RabbyPortfolio:
     """Answers the three whitelisted listings for one account."""
 
     def __init__(self, *, transport: httpx.BaseTransport | None = None, clock=received_now):
-        self.client = httpx.Client(base_url=API, timeout=30, transport=transport)
+        self.client = httpx.Client(
+            base_url=API,
+            timeout=30,
+            transport=transport,
+            headers={"Accept-Encoding": SUPPORTED_ACCEPT_ENCODING},
+        )
         self.clock = clock
 
     def fetch(
