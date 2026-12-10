@@ -283,27 +283,67 @@ class Observations:
         verify(config, pool.currency0)
         verify(config, pool.currency1)
         profile = config.accounts.binding(target.account).profile
-        native = int(
-            reader._rpc(
-                "eth_getBalance",
-                [profile.submitter.address, {"blockHash": block.hash, "requireCanonical": True}],
-            ),
-            16,
+        native, wallets, observed_allowances = self.account_state(
+            reader, target, profile.submitter, block
         )
-        wallets = self.wallet_balances(reader, target, block)
         return self.snapshot_type(
             target=target,
             pool=pool,
             owned=owned,
             wallet0=wallets[0],
             wallet1=wallets[1],
-            allowances=self.allowances(reader, target, block),
+            allowances=observed_allowances,
             native_balance=AssetAmount(asset=config.allocation(name).native_asset, amount=native),
             payer=profile.submitter,
             position=self.observed_position(reader, target, owned, block),
             quotes_included=quotes,
             **self.snapshot_quotes(reader, config, owned, pool, quotes, residual),
         )
+
+    def account_state(self, reader, target, submitter, block):
+        """Read payer native balance, fund token balances and allowances in one batch."""
+        selector = {"blockHash": block.hash, "requireCanonical": True}
+        if not (hasattr(reader, "batch_many") and hasattr(reader, "batch_calls")):
+            native = int(reader._rpc("eth_getBalance", [submitter.address, selector]), 16)
+            return (
+                native,
+                self.wallet_balances(reader, target, block),
+                self.allowances(reader, target, block),
+            )
+        from almanak.gateway.ethereum import EthCall, decode_calls, encode_calls
+
+        reader._require_pinned(block, f"balanceOf(address) on {target.assets[0].reference}")
+        spenders = (target.contracts.router, target.contracts.position_manager)
+        abi_calls = [
+            *(
+                EthCall(asset.reference, "balanceOf(address)", ("address",), (target.fund.address,))
+                for asset in target.assets
+            ),
+            *(
+                EthCall(
+                    asset.reference,
+                    "allowance(address,address)",
+                    ("address", "address"),
+                    (target.fund.address, spender),
+                )
+                for asset in target.assets
+                for spender in spenders
+            ),
+        ]
+        raw = reader.batch_many(
+            [("eth_getBalance", [submitter.address, selector]), *encode_calls(abi_calls, block)]
+        )
+        values = [row[0] for row in decode_calls(abi_calls, raw[1:])]
+        wallets = tuple(
+            AssetAmount(asset=asset, amount=amount)
+            for asset, amount in zip(target.assets, values[:2], strict=True)
+        )
+        pairs = ((asset, spender) for asset in target.assets for spender in spenders)
+        allowances = tuple(
+            Allowance(asset=asset, spender=spender, amount=amount)
+            for (asset, spender), amount in zip(pairs, values[2:], strict=True)
+        )
+        return int(raw[0], 16), wallets, allowances
 
     def observed_position(self, reader, target, owned, block):
         """The owned NFT as the chain states it, or the one the ownership is to adopt.

@@ -875,18 +875,24 @@ def provider_answering_a_send(pending, statuses):
 
     statuses, calls = list(statuses), []
 
-    def respond(request):
-        body = json.loads(request.content)
-        calls.append(body)
-        if body["method"] == "eth_sendRawTransaction" and statuses:
-            return httpx.Response(statuses.pop(0))
+    def answer(item):
+        calls.append(item)
         result = {
             "eth_getTransactionByHash": None,
             "eth_getCode": "0x",
             "eth_getTransactionCount": hex(pending.nonce),
             "eth_sendRawTransaction": pending.tx_hash,
-        }[body["method"]]
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+        }[item["method"]]
+        return {"jsonrpc": "2.0", "id": item["id"], "result": result}
+
+    def respond(request):
+        body = json.loads(request.content)
+        if isinstance(body, list):
+            return httpx.Response(200, json=[answer(item) for item in body])
+        if body["method"] == "eth_sendRawTransaction" and statuses:
+            calls.append(body)
+            return httpx.Response(statuses.pop(0))
+        return httpx.Response(200, json=answer(body))
 
     return httpx.Client(transport=httpx.MockTransport(respond)), calls
 
@@ -948,16 +954,21 @@ def test_rate_limited_broadcast_retains_identity_for_retry(production_attempt, m
     monkeypatch.setattr("almanak.gateway.rate_limits.monotonic", lambda: clock[0])
     calls = []
 
-    def respond(request):
-        body = json.loads(request.content)
-        calls.append(body)
+    def answer(item):
+        calls.append(item)
         result = {
             "eth_getTransactionByHash": None,
             "eth_getCode": "0x",
             "eth_getTransactionCount": hex(pending.nonce),
             "eth_sendRawTransaction": pending.tx_hash,
-        }[body["method"]]
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+        }[item["method"]]
+        return {"jsonrpc": "2.0", "id": item["id"], "result": result}
+
+    def respond(request):
+        body = json.loads(request.content)
+        if isinstance(body, list):
+            return httpx.Response(200, json=[answer(item) for item in body])
+        return httpx.Response(200, json=answer(body))
 
     backend = backend_for(state.config, pending.before.position.reserve.block)
     backend.validate_pending = lambda _: None

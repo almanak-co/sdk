@@ -64,10 +64,15 @@ class FastChain:
             "eth_gasPrice": "0x3",
         }.get(method, "0x")
 
+    def answer(self, item):
+        result = self.result(item["method"], item["params"])
+        return {"jsonrpc": "2.0", "id": item["id"], "result": result}
+
     def respond(self, request):
         payload = json.loads(request.content)
-        result = self.result(payload["method"], payload["params"])
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+        if isinstance(payload, list):
+            return httpx.Response(200, json=[self.answer(item) for item in payload])
+        return httpx.Response(200, json=self.answer(payload))
 
 
 PROFILES = {
