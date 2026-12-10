@@ -889,9 +889,10 @@ earns nothing.
   amounts cover at both edges of `--slippage-bps`, so it is smaller than they
   cover at the current price and the rest stays in the wallet. The difference is
   about half the slippage over a wide range and far more in a narrow one: half
-  the position or more where the slippage reaches both bounds of the range and
-  the stated amounts are in the proportion the range takes at the price, less
-  where one amount is larger than that proportion needs.
+  the position or more in a roughly centered range where the slippage reaches
+  both bounds and the stated amounts are in the proportion the range takes at
+  the price, and less in an off-center range where one amount is larger than
+  that proportion needs.
   Tell the user this before an open into a narrow range, and propose the
   smallest slippage that fits the step. One amount stated for a range beside
   the price is not reduced: it is a one-sided order for all that amount covers,

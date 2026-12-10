@@ -1246,10 +1246,11 @@ independently.
   request that ended before its mint is the stated amount, to the same
   spenders, until `ax revoke-exchange` clears it; the minted position is
   smaller than the stated amounts cover at the planned price, by about half
-  the slippage in a wide range and by half the position or more in a range
-  narrower than the slippage when the stated amounts are in the proportion the
-  range takes at the price, less when one amount is larger than that needs, and
-  the rest stays in the wallet. One amount
+  the slippage in a wide range and by half the position or more in a roughly
+  centered range narrower than the slippage when the stated amounts are in the
+  proportion the range takes at the price (less in an off-center range when one
+  amount is larger than that needs), and the rest stays in the wallet. One
+  amount
   stated for a range the price lies beside is not sized for the slippage: its
   mint is for all that amount covers and may take none of the other currency.
   The approval amounts and the sizing are planning and gateway rules, not

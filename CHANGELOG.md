@@ -39,10 +39,10 @@ its changelog is on the `v2` branch.
   position is smaller than before for the same amounts and the rest stays in the
   wallet: by about half the slippage in a range much wider than the slippage, and by
   far more in a narrow one, about 8% at 50 basis points in a range of 6% either side
-  and half or more where the slippage reaches both bounds of the range and the stated
-  amounts are in the proportion the range takes at the price. Where one amount is
-  larger than that proportion needs, the other sets the size and the cut is smaller,
-  about 9% in one such case. One amount
+  and half or more in a roughly centered range where the slippage reaches both bounds
+  and the stated amounts are in the proportion the range takes at the price. In an
+  off-center range where one amount is larger than that proportion needs, the other
+  sets the size and the cut can be smaller, about 9% in one such case. One amount
   stated for a range beside the price is a one-sided order as before: the mint is for
   all that amount covers and reverts once the price has entered the range.
   A price beyond the slippage is refused as before. Strategy runs are unchanged (#62).
