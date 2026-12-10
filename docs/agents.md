@@ -51,6 +51,7 @@ The skill covers every direct action the CLI serves for a plain wallet:
 | Swaps | `ax swap` | [Swaps](operating.md#swaps) |
 | Liquidity | `ax open-liquidity`, `ax increase-liquidity`, `ax decrease-liquidity`, `ax collect-liquidity-fees`, `ax close-liquidity`, `ax revoke-exchange` | [Liquidity](operating.md#liquidity) |
 | Bridges | `ax bridge`, `ax bridge-status`, `ax revoke-bridge` | [Bridges](operating.md#bridges) |
+| Wrapping | `ax wrap`, `ax unwrap` | [Wrapping and unwrapping](operating.md#wrapping-and-unwrapping) |
 
 It holds no list of chains. Before an action the agent runs `almanak support` for
 the connector and chain and goes on only when `direct_actions` lists the action's
@@ -195,7 +196,9 @@ instruction.
   NG factory registers, and no metapool. An older pool, such as the 3pool, is
   refused with `unsupported_pool`. On Curve a coin is named by its CAIP-19 asset,
   never by a symbol or an index.
-- An action takes the token itself: a chain's native coin must already be wrapped.
+- Protocol actions take the wrapped ERC-20 token: use `ax wrap` and `ax unwrap` to
+  convert between a chain's native coin and its canonical wrapped token on the
+  supported chains.
 - The agent cannot send funds back. It sends nothing to another address: a bridge
   moves funds only to the wallet's own address on another chain, so funds leave
   the wallet only through its key, which the user should keep a copy of.

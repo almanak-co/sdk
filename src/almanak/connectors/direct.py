@@ -195,6 +195,10 @@ def binding_for(config) -> DirectActions:
     name = getattr(config, "connector", "aave_v4")
     if name is None:
         raise ValueError("a composed configuration serves no direct action")
+    if str(name) == "wrapped_native":
+        from almanak.connectors.wrapped_native.direct import DIRECT
+
+        return DIRECT
     return binding(str(name))
 
 

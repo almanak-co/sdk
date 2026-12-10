@@ -23,6 +23,7 @@ def allocation_connector(allocation) -> ConnectorId:
     from almanak.connectors.sparklend.models import Allocation as Spark
     from almanak.connectors.uniswap_v3.models import Allocation as UniswapV3
     from almanak.connectors.uniswap_v4.models import Allocation as UniswapV4
+    from almanak.connectors.wrapped_native.models import Allocation as WrappedNative
 
     return trusted_type(
         allocation,
@@ -43,6 +44,7 @@ def allocation_connector(allocation) -> ConnectorId:
             (Slipstream, "aerodrome_slipstream"),
             (UniswapV3, "uniswap_v3"),
             (UniswapV4, "uniswap_v4"),
+            (WrappedNative, "wrapped_native"),
         ),
     )
 
@@ -68,6 +70,7 @@ def target_bindings():
     from almanak.connectors.sparklend.domain import Target as Spark
     from almanak.connectors.uniswap_v3.models import Target as UniswapV3
     from almanak.connectors.uniswap_v4.models import Target as UniswapV4
+    from almanak.connectors.wrapped_native.models import Target as WrappedNative
 
     return (
         (AaveV3, "aave_v3"),
@@ -85,6 +88,7 @@ def target_bindings():
         (Slipstream, "aerodrome_slipstream"),
         (UniswapV3, "uniswap_v3"),
         (UniswapV4, "uniswap_v4"),
+        (WrappedNative, "wrapped_native"),
     )
 
 
