@@ -397,15 +397,18 @@ def test_a_running_coordinator_reports_its_fee_ceiling_hold_until_it_ends(
     supervisor.persist(stage="running", coordinator_log_offset=log.stat().st_size)
     monkeypatch.setattr("almanak.supervisor.running", lambda _: True)
     assert supervisor.status()["diagnostic"] is None
+    assert supervisor.status()["hold"] is None
 
-    def hold(kind, quote):
+    def hold(kind, quote, **extra):
         reason = f"quoted {quote} wei"
         with log.open("a") as stream:
-            stream.write(json.dumps({"event": "gas_ceiling_hold", "kind": kind, "reason": reason}))
+            stream.write(
+                json.dumps({"event": "gas_ceiling_hold", "kind": kind, "reason": reason, **extra})
+            )
             stream.write("\n" + json.dumps({"event": "dashboard_export_failed"}) + "\n")
         return supervisor.status()
 
-    response = hold("gas_price", 5)
+    response = hold("gas_price", 5, elapsed_seconds=42, attempt=3)
     assert response["stage"] == "running" and response["coordinator"] == "running"
     assert response["diagnostic"] == (
         "Coordinator holding on gas_price: the market fee quote is above the gas policy's "
@@ -413,14 +416,28 @@ def test_a_running_coordinator_reports_its_fee_ceiling_hold_until_it_ends(
         "attempt and proceeds once the quote is within the ceiling. Each quote is in "
         "logs/coordinator.log."
     )
+    assert response["hold"] == {
+        "kind": "gas_price",
+        "field": "max_gas_price_wei",
+        "since_seconds": 42,
+        "attempts": 3,
+    }
     # The diagnostic names the ceiling, not the quote, so a new quote does not change it.
     assert hold("gas_price", 6)["diagnostic"] == response["diagnostic"]
-    assert "max_transaction_fee" in hold("gas_fee_quote", 7)["diagnostic"]
-    # A hold is never persisted as the workspace's diagnostic.
-    assert supervisor.state.get("diagnostic") is None
+    fee_hold = hold(
+        "gas_fee_quote", 7, since="2020-01-01T00:00:00+00:00", elapsed_seconds=1, attempt=2
+    )
+    assert "max_transaction_fee" in fee_hold["diagnostic"]
+    assert fee_hold["hold"]["kind"] == "gas_fee_quote"
+    assert fee_hold["hold"]["field"] == "max_transaction_fee"
+    assert fee_hold["hold"]["since_seconds"] > 1000
+    assert fee_hold["hold"]["attempts"] == 2
+    # A hold is never persisted as the workspace's diagnostic or state.
+    assert supervisor.state.get("diagnostic") is None and "hold" not in supervisor.state
     with log.open("a") as stream:
         stream.write(json.dumps(ended) + "\n")
     assert supervisor.status()["diagnostic"] is None
+    assert supervisor.status()["hold"] is None
 
 
 def test_failure_kind_is_reported_only_for_the_failed_stage(supervisor):

@@ -24,6 +24,7 @@ from almanak.backtest.prepared import (
 from almanak.backtest.strategy_prices import strategy_requirements
 from almanak.connectors.dex_economic_dataset import PoolDataset, targets
 from almanak.gateway.auth import read_token
+from almanak.gateway.credentials import write_private
 from almanak.triggers import IntervalSelection
 
 
@@ -129,9 +130,7 @@ class PreparationBinding:
             write_json(path, request)
         token = directory / "gateway-auth.token"
         if not token.exists():
-            with token.open("x") as output:
-                token.chmod(0o600)
-                output.write(secrets.token_hex(32))
+            write_private(token, secrets.token_hex(32))
 
     def authorize_ranges(self, directory, config, settings, env_file):
         write_json(

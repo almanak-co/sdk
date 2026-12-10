@@ -68,12 +68,34 @@ def authority_backend(authority_trace, monkeypatch):
             json.dumps([r["method"], r["params"]], sort_keys=True): r["result"] for r in rows
         }
         config = LendingConfig.model_validate_json(json.dumps(authority_trace["config"]))
+        manifest_for_slots = PermissionManifest.model_validate_json(
+            json.dumps(authority_trace["manifest"])
+        )
+        # The older recorded trace predates checking Periphery.unwrappers (slot 6),
+        # which is zero on a pristine Roles deployment.
+        zero_unwrappers = {
+            (
+                p.profile.roles_module,
+                hex(
+                    mapping_slot("bytes32", bytes.fromhex(g.target[2:]) + g.selector + bytes(8), 6)
+                ),
+            )
+            for p in manifest_for_slots.partitions
+            for g in p.grants
+        }
         batches: list[int] = []
 
         def answer(body):
             key = json.dumps([body["method"], body["params"]], sort_keys=True)
-            assert key in responses, (body["method"], body["params"])
-            value = responses[key]
+            if key in responses:
+                value = responses[key]
+            elif (
+                body["method"] == "eth_getStorageAt"
+                and (body["params"][0], body["params"][1]) in zero_unwrappers
+            ):
+                value = "0x" + "00" * 32
+            else:
+                raise AssertionError((body["method"], body["params"]))
             result = override(body, value) if override else {"result": value}
             return {"jsonrpc": "2.0", "id": body["id"], **result}
 
@@ -104,7 +126,8 @@ def test_verification_reads_installed_grants_from_storage(authority_trace, autho
     result = verify(config, manifest, backend)
     expected = dict(authority_trace["verification"])
     # Storage and code reads only; the recorded Roles history is no longer read.
-    expected["verification_rpc_calls"] = 181
+    grant_count = sum(len(p.grants) for p in manifest.partitions)
+    expected["verification_rpc_calls"] = 181 + grant_count
     expected["observations"] = [expected["observation"]] * len(manifest.partitions)
     expected["observation"] = None
     assert result == expected
@@ -194,17 +217,21 @@ def test_regeneration_reproduces_installed_grants(
         "extra_target",
         "missing_member",
         "default_role",
+        "unwrapper",
         "code",
     ],
 )
 def test_installed_authority_mutations_are_refused(authority_trace, authority_backend, mutation):
     manifest = PermissionManifest.model_validate_json(json.dumps(authority_trace["manifest"]))
     profile = manifest.partitions[0].profile
+    first_grant = manifest.partitions[0].grants[0]
     root = mapping_slot("bytes32", bytes.fromhex(profile.role_key[2:]), 4)
+    scope_key = bytes.fromhex(first_grant.target[2:]) + first_grant.selector + bytes(8)
     slots = {
-        "extra_target": mapping_slot("address", manifest.partitions[0].grants[0].target, root + 1),
+        "extra_target": mapping_slot("address", first_grant.target, root + 1),
         "missing_member": mapping_slot("address", profile.operator.address, root),
         "default_role": mapping_slot("address", profile.operator.address, 7),
+        "unwrapper": mapping_slot("bytes32", scope_key, 6),
     }
 
     def mutate(body, value):
@@ -216,7 +243,11 @@ def test_installed_authority_mutations_are_refused(authority_trace, authority_ba
             and method == "eth_getStorageAt"
             and params[:2] == [profile.roles_module, hex(slots[mutation])]
         ):
-            value = hex({"extra_target": 1, "missing_member": 0, "default_role": 1}[mutation])
+            value = hex(
+                {"extra_target": 1, "missing_member": 0, "default_role": 1, "unwrapper": 1}[
+                    mutation
+                ]
+            )
         return {"result": value}
 
     config, backend = authority_backend(mutate)

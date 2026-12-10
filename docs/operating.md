@@ -784,6 +784,22 @@ history may not report the next one. The gas limit is the estimate with a 25% bu
 and at most `--max-gas-limit`, 1,200,000 unless stated. Reads are no older than 120
 seconds.
 
+A later step can therefore be refused after earlier ones were mined. A `gas_price`,
+`gas_limit`, `gas_budget` or `gas_fee_quote` refusal then says that the mined steps of
+the request stand and names them: nothing was signed for the refused step, so
+`ax recover` lists nothing for it. A direct command is not resumed. Running the same
+command again plans from the current balances and allowances. It can skip an approval
+that still stands, but SparkLend, Morpho, Aave V3 and Compound V3 refuse with
+`allowance_mismatch` when the standing amount differs from what the request spends,
+and it can send a mined borrow, withdrawal or other step again. Check the position first.
+The ceiling is still checked one transaction at a time and is never a total for the
+action. A `gas_price` refusal of a freshly quoted step names the parts of the bid
+when they reproduce the refused price: the base fee, the multiplier applied to it and
+the tip, and the node's gas price where that set the bid. A replacement priced above
+its quote names only the price and the ceiling. The quote is read from one block, so
+one block with a high tip can produce a bid far above the market, and a retry quotes
+again; after a mined step the message leaves out the retry.
+
 | Option | Meaning |
 | --- | --- |
 | market selection | The same flags or `--config` file as `ax lending-reserve`. |

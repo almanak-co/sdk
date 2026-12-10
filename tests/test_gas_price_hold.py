@@ -96,6 +96,7 @@ def test_a_quote_above_the_ceiling_holds_past_the_read_horizon_then_signs(
         ("held", kind, ABOVE, "running")
     }
     assert {e["stops_after_seconds"] for e in holds} == {None}
+    assert len({e["since"] for e in holds}) == 1 and isinstance(holds[0]["since"], str)
     assert [e["retry_in_seconds"] for e in holds[:5]] == [5, 10, 20, 40, 60]
     assert holds[-1]["elapsed_seconds"] > TRANSIENT_HOLD_HORIZON_SECONDS
     assert recovered == {
@@ -328,8 +329,8 @@ def test_fixed_operator_fees_above_the_ceiling_stop_instead_of_holding(monkeypat
         execution, "execution_gas", lambda config: SimpleNamespace(policy=lambda a: limits)
     )
 
-    def validate(state, operation, balance, gas, price, exposure):
-        validate_fee_limits(limits, gas, price, exposure)
+    def validate(state, operation, balance, gas, price, exposure, quote):
+        validate_fee_limits(limits, gas, price, exposure, quote)
 
     monkeypatch.setattr(execution, "validate_budget", validate)
     operation = SimpleNamespace(account="main")

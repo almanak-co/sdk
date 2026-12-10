@@ -65,6 +65,17 @@ def write_private(path, contents: str, *, dir_fd=None, opened=lambda: None):
     """Create one private file; `opened` runs once the file exists as this call's own."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     descriptor = os.open(path, flags, 0o600, dir_fd=dir_fd)
+    try:
+        # Restore owner read/write even under restrictive umasks (e.g. 0477) without
+        # ever exposing group or other permissions.
+        os.fchmod(descriptor, 0o600)
+    except BaseException:
+        try:
+            os.unlink(path, dir_fd=dir_fd)
+        except OSError:
+            pass
+        os.close(descriptor)
+        raise
     opened()
     with os.fdopen(descriptor, "w") as handle:
         handle.write(contents + "\n")

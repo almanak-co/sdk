@@ -24,7 +24,7 @@ from almanak.gateway.production_fees import (
     validate_budget,
     validate_receipt_cost,
 )
-from almanak.gateway.request_scope import once, timed
+from almanak.gateway.request_scope import memoized, once, timed
 from almanak.gateway.reverts import MODULE_TRANSACTION_FAILED, describe
 from almanak.gateway.roles_storage import ReadPlan
 from almanak.gateway.signed_transaction import verify_signed
@@ -97,6 +97,61 @@ def plan_operation(gateway, state, intent, before):
     if quoted is not None:
         return quoted(gateway, state, intent, before)
     return adapter.operation(gateway.config, state, intent, before)
+
+
+def can_batch_reads(reader) -> bool:
+    return isinstance(reader, EthereumReader) and type(reader)._rpc is EthereumReader._rpc
+
+
+def submitter_counts(reader, submitter: str) -> list[int]:
+    if can_batch_reads(reader):
+        reader.verify_chain()
+        raw = reader.batch_many(
+            [
+                ("eth_getTransactionCount", [submitter, "latest"]),
+                ("eth_getTransactionCount", [submitter, "pending"]),
+            ]
+        )
+        return [int(value, 16) for value in raw]
+    return [
+        int(reader._rpc("eth_getTransactionCount", [submitter, tag]), 16)
+        for tag in ("latest", "pending")
+    ]
+
+
+def audit_outcomes_sequential(reader, outcomes) -> None:
+    for outcome in outcomes:
+        receipt = reader._rpc("eth_getTransactionReceipt", [outcome.tx_hash], allow_none=True)
+        expected = outcome.after.block
+        if receipt is None or receipt["blockHash"] != expected.hash:
+            raise DataError(
+                "reorganization", "recorded execution is absent from this chain history"
+            )
+        if reader.pin_block(expected.number).hash != expected.hash:
+            raise DataError("reorganization", "recorded execution block is no longer canonical")
+
+
+def audit_outcomes_batched(reader, outcomes) -> None:
+    reader.verify_chain()
+    numbers = list(dict.fromkeys(outcome.after.block.number for outcome in outcomes))
+    calls = [
+        *(("eth_getTransactionReceipt", [outcome.tx_hash]) for outcome in outcomes),
+        *(("eth_getBlockByNumber", [hex(number), False]) for number in numbers),
+    ]
+    results = reader.batch_many(calls, allow_none=True)
+    receipts = results[: len(outcomes)]
+    headers = dict(zip(numbers, results[len(outcomes) :], strict=True))
+    for outcome, receipt in zip(outcomes, receipts, strict=True):
+        expected = outcome.after.block
+        if receipt is None or receipt["blockHash"] != expected.hash:
+            raise DataError(
+                "reorganization", "recorded execution is absent from this chain history"
+            )
+        header = headers[expected.number]
+        if header is None or header.get("hash") != expected.hash:
+            raise DataError("reorganization", "recorded execution block is no longer canonical")
+        if reader._pin_by_number or reader._verify_context:
+            reader._remember(header)
 
 
 class EvmGateway:
@@ -216,6 +271,12 @@ class EvmGateway:
         read that way here too: this is a check before the attempt's bytes are sent.
         """
         pending = state.pending
+        reader = getattr(self, "reader", None)
+        tx_hash = getattr(pending, "tx_hash", None)
+        if reader is not None and tx_hash is not None:
+            current = memoized(("submission", reader.chain, tx_hash, "current"))
+            if current is not None:
+                return current.native_balance
         if self.own_observer(pending) is None:
             balances = {o.target: o.native_balance for o in self.observe(state)}
             return balances[pending.operation.target]
@@ -302,21 +363,16 @@ class EvmGateway:
         from almanak.external_effects import ExternalEffect
 
         self.guard()
-        for outcome in state.outcomes:
-            if isinstance(outcome, ExternalEffect):
-                continue
-            if outcome.operation.target.fund.chain != self.reader.chain:
-                continue
-            receipt = self.reader._rpc(
-                "eth_getTransactionReceipt", [outcome.tx_hash], allow_none=True
-            )
-            expected = outcome.after.block
-            if receipt is None or receipt["blockHash"] != expected.hash:
-                raise DataError(
-                    "reorganization", "recorded execution is absent from this chain history"
-                )
-            if self.reader.pin_block(expected.number).hash != expected.hash:
-                raise DataError("reorganization", "recorded execution block is no longer canonical")
+        chain_outcomes = [
+            outcome
+            for outcome in state.outcomes
+            if not isinstance(outcome, ExternalEffect)
+            and outcome.operation.target.fund.chain == self.reader.chain
+        ]
+        if len(chain_outcomes) > 1 and can_batch_reads(self.reader):
+            audit_outcomes_batched(self.reader, chain_outcomes)
+        else:
+            audit_outcomes_sequential(self.reader, chain_outcomes)
 
         if self.connector.requests is not None:
             self.connector.requests.audit(self, state)
@@ -409,8 +465,8 @@ class EvmGateway:
         if isinstance(execution.binding.profile, SafeRoles):
             simulated(self.reader, execution, "eth_call", [tx, "latest"])
         submitter = execution.submitter.address
-        nonce = int(self.reader._rpc("eth_getTransactionCount", [submitter, "latest"]), 16)
-        if nonce != int(self.reader._rpc("eth_getTransactionCount", [submitter, "pending"]), 16):
+        nonce, pending_nonce = submitter_counts(self.reader, submitter)
+        if nonce != pending_nonce:
             raise DataError("nonce_conflict", "submitter has an unknown pending transaction")
         for released in getattr(state, "released", ()):
             released_submitter, released_nonce = submission_slot(released)
@@ -722,7 +778,7 @@ class EvmGateway:
                 "the signed transaction passed its protocol deadline and can only revert",
             )
         try:
-            once((*key, "current"), lambda: self.validate_current(pending) or True)
+            once((*key, "current"), lambda: self.validate_current(pending))
         except DataError as exc:
             if unsendable_refusal(pending, exc) and not self.enforces_deadline(pending.operation):
                 raise unsendable(self.config, pending, exc) from exc
@@ -730,11 +786,7 @@ class EvmGateway:
 
     def require_nonce_unused(self, pending):
         submitter = self.config.accounts.binding(pending.operation.account).profile.submitter
-        counts = [
-            int(self.reader._rpc("eth_getTransactionCount", [submitter.address, tag]), 16)
-            for tag in ("latest", "pending")
-        ]
-        if counts != [pending.nonce, pending.nonce]:
+        if submitter_counts(self.reader, submitter.address) != [pending.nonce, pending.nonce]:
             raise DataError(
                 "nonce_conflict",
                 "unknown execution occupies the recorded nonce; reconcile before continuing",
@@ -976,7 +1028,8 @@ def validate_quoted_budget(backend, state, operation, before, fees, exposure):
     """
     gas, price = fees["gas"], fees["gas_price"]
     try:
-        validate_budget(state, operation, before.native_balance, gas, price, exposure)
+        quote = fees.get("fee_quote")
+        validate_budget(state, operation, before.native_balance, gas, price, exposure, quote)
     except DataError as exc:
         if exc.kind != "gas_fee_quote" or not exposure:
             raise
