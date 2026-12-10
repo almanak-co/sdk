@@ -9,6 +9,15 @@ its changelog is on the `v2` branch.
 ## [Unreleased]
 
 ### Added
+- `almanak status` reports an active fee-ceiling hold as a live, unpersisted `hold`
+  object (`kind`, `field`, `since_seconds`, `attempts`) computed from the coordinator's
+  `gas_ceiling_hold` UTC `since` timestamp (falling back to `elapsed_seconds`), keeping
+  the existing prose `diagnostic` unchanged (#95).
+- `almanak check --online` probes historical state (`head - 100000`) when checking a
+  latest-anchor fork target (failing closed in `fork_compatibility` with
+  `historical_state`) and emits a non-blocking `historical_state` warning during
+  `--production --online` checks when the operator also declares fork or backtest
+  modes (#94).
 - Opt-in live QA under `scripts/live_qa`, outside default pytest and CI. The read
   level runs `almanak ax` reads on the public endpoints without a key, compares them
   with direct reads and reports each case as pass, fail or blocked. The write level
@@ -21,6 +30,10 @@ its changelog is on the `v2` branch.
   agent both.
 
 ### Changed
+- Unverified PancakeSwap V3 liquidity-mining callback refusals now include the pool
+  address, callback address, bytecode length, keccak code hash, and verified revision
+  names (`lm_v4, lm_v1`) in both the error message and structured `details`, without
+  issuing an extra RPC read (#96).
 - `almanak ax revoke-exchange` on a wallet with nothing left to revoke exits 0 instead
   of failing with `invalid_input` and exit 1. It plans and signs nothing and reports
   `executed: false`, `completed: true`, `position_before` and a `note` that starts

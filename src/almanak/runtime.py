@@ -942,6 +942,8 @@ class TickHolds:
         self.attempts = 0
         # Monotonic time of the first held tick; meaningful while attempts > 0.
         self.since = 0.0
+        # Wall-clock UTC instant the hold started, so status can report age between ticks.
+        self.started_at: datetime | None = None
         # Whether this hold has logged that it outlasted the horizon without stopping.
         self.escalated = False
 
@@ -954,6 +956,7 @@ class TickHolds:
         now = time.monotonic()
         if not self.attempts:
             self.since = now
+            self.started_at = getattr(runtime, "clock", utc_now)()
         self.attempts += 1
         elapsed = now - self.since
         mode = hold_mode(runtime)
@@ -967,6 +970,7 @@ class TickHolds:
             reason=str(error),
             mode=mode,
             attempt=self.attempts,
+            since=self.started_at.isoformat() if self.started_at is not None else None,
             elapsed_seconds=round(elapsed),
             retry_in_seconds=None if final else next_delay(runtime, 0, self.attempts),
             stops_after_seconds=self.horizon if bounded else None,
@@ -992,6 +996,7 @@ class TickHolds:
                 elapsed_seconds=round(time.monotonic() - self.since),
             )
         self.attempts = 0
+        self.started_at = None
         self.escalated = False
 
 
