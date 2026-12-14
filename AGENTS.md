@@ -1413,6 +1413,11 @@ independently.
   listing says nothing about what it serves a status read.
 - Proposed, not accepted: the agent skill bridges only to its own wallet's
   address and refuses any other recipient, although the command takes one.
+- Accepted: the agent skill may create scheduled checks with the scheduler of
+  the agent's own environment. A scheduled run reads, reports and previews. It
+  never passes `--execute`, never resolves a kept record, and a standing
+  instruction is not a confirmation. Unattended execution stays with the
+  proposed action policy below.
 - Operator actions have no amount ceiling or cumulative budget; the required
   fee ceilings and the wallet balance bound them. An operator-managed action
   policy is proposed, not accepted.
