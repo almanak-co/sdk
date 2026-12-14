@@ -171,6 +171,7 @@ def test_held_ticks_log_back_off_and_recover(loop, capsys):  # noqa: F811
             "reason": "eth_getCode: HTTP 429",
             "mode": "running",
             "attempt": n,
+            "since": (START + timedelta(seconds=5)).isoformat(),
             "elapsed_seconds": elapsed,
             "retry_in_seconds": retry,
             "stops_after_seconds": TRANSIENT_HOLD_HORIZON_SECONDS,
