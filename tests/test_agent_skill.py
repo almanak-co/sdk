@@ -1862,3 +1862,27 @@ def test_the_skill_reports_the_step_count_and_that_later_gas_is_not_quoted():
     assert "Tell the user how many transactions are planned" in bridge
     assert "a deposit refused on its own quote leaves the approval mined" in bridge
     assert "the deposit's gas is not quoted up front" in bridge
+
+
+def test_the_skill_and_agents_page_document_wrap_and_unwrap():
+    from almanak.connectors.wrapped_native.pins import supported_chains
+
+    wrap_commands = {
+        name
+        for name, parser in ax_parsers().items()
+        if parser.get_default("product") == "operator-wrap"
+    }
+    assert wrap_commands == {"wrap", "unwrap"}
+    previewed = {line.split()[2] for line in commands() if line.startswith("almanak ax ")}
+    assert wrap_commands <= previewed
+    for line in commands():
+        if line.startswith("almanak ax ") and line.split()[2] in wrap_commands:
+            assert line.endswith(ENDING) and "--execute" not in line, line
+    wrapping = " ".join(section("Wrapping").split())
+    for chain in supported_chains():
+        assert str(chain) in wrapping, chain
+    assert "eip155:999" in wrapping
+    assert "funding_unavailable" in wrapping and "deployment_changed" in wrapping
+    page = " ".join((ROOT / "docs/agents.md").read_text().split())
+    for command in wrap_commands:
+        assert f"`ax {command}`" in page, command

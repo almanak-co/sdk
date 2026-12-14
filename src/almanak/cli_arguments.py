@@ -500,8 +500,10 @@ def advanced(products):
     portfolio(commands)
     from almanak.ax_actions import arguments as operator_actions
     from almanak.ax_bridge import status_arguments
+    from almanak.ax_wrap import arguments as wrap_arguments
 
     operator_actions(commands, lending_source)
+    wrap_arguments(commands)
     status_arguments(commands)
 
 
@@ -886,6 +888,10 @@ def parse_validated(parser, argv=None):
         from almanak.ax_actions import validate_arguments
 
         validate_arguments(parser, args)
+    if product == "operator-wrap":
+        from almanak.ax_wrap import validate as validate_wrap
+
+        validate_wrap(parser, args)
     if product == "ax-bridge-status":
         from almanak.ax_bridge import validate as validate_bridge
 

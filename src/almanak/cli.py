@@ -92,62 +92,57 @@ def error_document(exc: Exception) -> dict | None:
     return None
 
 
-def dispatch(args) -> int:
-    if (
-        args.product in ("run", "pause", "shutdown")
-        or getattr(args, "run", None) is not None
-        and args.product in ("resume", "teardown", "status")
-    ):
-        from almanak.workspace import command
+def lazy_command(module: str, attr: str):
+    def invoke(args) -> int:
+        from importlib import import_module
 
-        return command(args)
-    if args.product in ("report", "support"):
-        from almanak.reports import command
+        return getattr(import_module(module), attr)(args)
 
-        return command(args)
-    if args.product in ("wallet-create", "production-check"):
-        from almanak.gateway.production_cli import command
+    return invoke
 
-        return command(args)
-    if args.product == "test":
-        from almanak.testflow import command as lifecycle_test
 
-        return lifecycle_test(args)
-    if args.product == "test-config":
-        from almanak.fork_operator import command as fork_config
+def is_workspace_command(args) -> bool:
+    return args.product in ("run", "pause", "shutdown") or (
+        getattr(args, "run", None) is not None and args.product in ("resume", "teardown", "status")
+    )
 
-        return fork_config(args)
-    if args.product.startswith("backtest"):
-        from almanak.backtest.cli import run
 
-        return run(args)
-    if args.product == "markets":
-        from almanak.markets import command as markets
-
-        return markets(args)
-    if args.product == "operator-action":
-        from almanak.ax_actions import command as operator_action
-
-        return operator_action(args)
-    if args.product == "operator-recover":
-        from almanak.ax_actions import recover_command
-
-        return recover_command(args)
-    if args.product.startswith("ax-"):
-        from almanak.ax import command
-
-        return command(args)
-    commands = {
+def product_handlers() -> dict[str, Any]:
+    reports = lazy_command("almanak.reports", "command")
+    production = lazy_command("almanak.gateway.production_cli", "command")
+    return {
+        "report": reports,
+        "support": reports,
+        "wallet-create": production,
+        "production-check": production,
+        "test": lazy_command("almanak.testflow", "command"),
+        "test-config": lazy_command("almanak.fork_operator", "command"),
+        "markets": lazy_command("almanak.markets", "command"),
+        "operator-action": lazy_command("almanak.ax_actions", "command"),
+        "operator-wrap": lazy_command("almanak.ax_wrap", "command"),
+        "operator-recover": lazy_command("almanak.ax_actions", "recover_command"),
         "check": check_config,
         "gateway": run_gateway,
         "read-gateway": run_read_gateway,
         "fork-venue": run_fork_venue,
         "permissions": run_permissions,
+        "start": lifecycle,
+        "resume": lifecycle,
+        "teardown": lifecycle,
+        "status": lifecycle,
     }
-    if args.product in commands:
-        return commands[args.product](args)
-    if args.product in ("start", "resume", "teardown", "status"):
-        return lifecycle(args)
+
+
+def dispatch(args) -> int:
+    if is_workspace_command(args):
+        return lazy_command("almanak.workspace", "command")(args)
+    if args.product.startswith("backtest"):
+        return lazy_command("almanak.backtest.cli", "run")(args)
+    if args.product.startswith("ax-"):
+        return lazy_command("almanak.ax", "command")(args)
+    handler = product_handlers().get(args.product)
+    if handler is not None:
+        return handler(args)
     raise ValueError(f"unknown product: {args.product}")
 
 

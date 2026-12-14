@@ -1149,8 +1149,45 @@ def recover_arguments(commands) -> None:
     public_rpc_option(transport)
 
 
-def arguments(commands, lending_source) -> None:
+def execution_arguments(action) -> None:
+    """Wallet, transport, gas ceilings and execution mode shared by every direct action."""
     from almanak.cli_arguments import public_rpc_option
+
+    action.add_argument(
+        "--wallet",
+        type=Path,
+        required=True,
+        help="directory written by `almanak wallet create`",
+    )
+    provider = action.add_mutually_exclusive_group(required=True)
+    provider.add_argument("--env-file", type=Path, help="private provider credentials")
+    public_rpc_option(provider)
+    action.add_argument(
+        "--max-gas-price-wei",
+        type=base_units,
+        required=True,
+        help="refuse a step whose quoted gas price is above this",
+    )
+    action.add_argument(
+        "--max-transaction-fee",
+        type=base_units,
+        required=True,
+        help="refuse a step whose fee could exceed this, in base units of the native asset",
+    )
+    action.add_argument(
+        "--max-gas-limit",
+        type=gas_units,
+        help="refuse a step whose gas, with its buffer, is above this"
+        " (default: an author gas policy's own, 1200000)",
+    )
+    action.add_argument(
+        "--execute",
+        action="store_true",
+        help="sign and send; without it the first step is planned and nothing is signed",
+    )
+
+
+def arguments(commands, lending_source) -> None:
     from almanak.connectors.direct import connectors_for, served_actions
 
     recover_arguments(commands)
@@ -1177,38 +1214,7 @@ def arguments(commands, lending_source) -> None:
         else:
             lending_source(action)
             request_arguments(name, action)
-        action.add_argument(
-            "--wallet",
-            type=Path,
-            required=True,
-            help="directory written by `almanak wallet create`",
-        )
-        provider = action.add_mutually_exclusive_group(required=True)
-        provider.add_argument("--env-file", type=Path, help="private provider credentials")
-        public_rpc_option(provider)
-        action.add_argument(
-            "--max-gas-price-wei",
-            type=base_units,
-            required=True,
-            help="refuse a step whose quoted gas price is above this",
-        )
-        action.add_argument(
-            "--max-transaction-fee",
-            type=base_units,
-            required=True,
-            help="refuse a step whose fee could exceed this, in base units of the native asset",
-        )
-        action.add_argument(
-            "--max-gas-limit",
-            type=gas_units,
-            help="refuse a step whose gas, with its buffer, is above this"
-            " (default: an author gas policy's own, 1200000)",
-        )
-        action.add_argument(
-            "--execute",
-            action="store_true",
-            help="sign and send; without it the first step is planned and nothing is signed",
-        )
+        execution_arguments(action)
 
 
 def request_arguments(name: str, action) -> None:

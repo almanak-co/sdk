@@ -43,6 +43,8 @@ class EconomicAction(StrEnum):
     SET_LEVERAGE = "set_leverage"
     BRIDGE = "bridge"
     REVOKE_BRIDGE = "revoke_bridge"
+    WRAP = "wrap"
+    UNWRAP = "unwrap"
 
 
 # OP-family production declarations rely on the gateway's quote-time L1/operator

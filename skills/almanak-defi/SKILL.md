@@ -85,8 +85,9 @@ public endpoint for each, as "Bridges" says. The limits:
 - `curve` takes only a pool that a reviewed StableSwap NG, TwoCrypto NG or
   TriCrypto NG factory registers, and no metapool. Every Curve command refuses an
   older pool, the 3pool for one, with `unsupported_pool`.
-- An action takes the token itself. A chain's native coin must already be wrapped
-  to be supplied, sold or provided; there is no wrap command.
+- Protocol actions take the token itself. To convert between a chain's native coin
+  and its canonical wrapped token (WETH, WAVAX, WBNB, WPOL), use `ax wrap` and
+  `ax unwrap` under "Wrapping".
 - An action has no amount ceiling. The wallet's balance and the fee ceilings bound
   it, and your confirmation step is an instruction to you, not a control the CLI
   enforces.
@@ -653,6 +654,34 @@ true, `completed` false and `refused.kind` `ownership`: nothing was sold, and
 the shares and any allowance, and say that the wallet's next swap in that pool is
 refused while it holds them. `ax close-liquidity` burns the shares, if the user
 decides so; then offer `ax revoke-exchange` for the allowance.
+
+## Wrapping
+
+`ax wrap` wraps an exact amount of a chain's native coin into its canonical wrapped
+ERC-20 token (`deposit()`), and `ax unwrap` unwraps the canonical wrapped token back
+into the native coin (`withdraw(uint256)`). Neither takes `--connector`:
+
+```bash
+almanak ax wrap --chain <chain> --amount <base units> <wallet and ceilings>
+almanak ax unwrap --chain <chain> --amount <base units> <wallet and ceilings>
+```
+
+- Supported on Ethereum (`eip155:1`), Avalanche (`eip155:43114`), Base (`eip155:8453`),
+  Arbitrum (`eip155:42161`), BNB (`eip155:56`), Optimism (`eip155:10`), Polygon
+  (`eip155:137`) and Robinhood (`eip155:4663`). Refused on HyperEVM (`eip155:999`).
+- Each action is one transaction with no approvals (`steps` is `["wrap"]` or
+  `["unwrap"]`), so `first_step` quotes the whole action's gas.
+- Before planning and before signing, the command verifies the canonical wrapped-native
+  contract against its pinned address, code hash and proxy implementation; a mismatch
+  refuses with `deployment_changed`.
+- For `ax wrap`, the wallet must hold `--amount` plus `--max-transaction-fee` in the
+  native coin (`funding_unavailable`). For `ax unwrap`, it must hold `--amount` of the
+  wrapped token (`funding_unavailable`) plus native coin for gas (`gas_budget`).
+- `position_before` and `position_after` report `native` and `wrapped` balances with
+  their CAIP-19 `asset` and base-unit `amount`.
+- Neither call carries a calldata deadline, so a kept record resolves through
+  `ax recover` and a maybe-sent step whose current validation fails stops with
+  `signed_attempt_unsendable`.
 
 ## Bridges
 

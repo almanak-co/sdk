@@ -9,6 +9,16 @@ its changelog is on the `v2` branch.
 ## [Unreleased]
 
 ### Added
+- `almanak ax wrap` and `almanak ax unwrap` convert an exact amount between a chain's
+  native asset and its pinned canonical wrapped ERC-20 token (WETH on Ethereum,
+  Arbitrum, Base, Optimism and Robinhood Chain; WAVAX on Avalanche; WPOL on Polygon;
+  WBNB on BNB Smart Chain) for a plain wallet, with no `--connector` flag and zero
+  approvals. Both commands preview by default, sign and broadcast only with `--execute`,
+  verify the canonical wrapped-native contract identity (address, bytecode hash, and
+  EIP-1967 implementation on proxy chains) before planning and signing, enforce native
+  `amount + max_transaction_fee` sufficiency on `wrap` and wrapped balance plus native
+  gas sufficiency on `unwrap`, reconcile mined receipts against chain-specific wrap
+  events, and support `--public-rpc`, `--env-file`, and durable `ax recover` (#36).
 - `almanak status` reports an active fee-ceiling hold as a live, unpersisted `hold`
   object (`kind`, `field`, `since_seconds`, `attempts`) computed from the coordinator's
   `gas_ceiling_hold` UTC `since` timestamp (falling back to `elapsed_seconds`), keeping

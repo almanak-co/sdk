@@ -598,9 +598,9 @@ Explicit process management remains under `service gateway`, `service fork`,
 
 ### Operator actions
 
-`almanak ax supply`, `withdraw`, `borrow`, `repay`, `collateral`, `swap` and the
-liquidity commands each run one action for one wallet in one process, with no
-strategy, workspace or gateway process to start. The lending commands:
+`almanak ax supply`, `withdraw`, `borrow`, `repay`, `collateral`, `swap`, `wrap`,
+`unwrap` and the liquidity commands each run one action for one wallet in one process,
+with no strategy, workspace or gateway process to start. The lending commands:
 
 ```bash
 almanak ax supply --connector aave_v4 --chain eip155:1 \
@@ -928,6 +928,47 @@ not leave. Once its deadline has passed the swap can only be released, and a
 production run releases it after the shares are removed: until then each attempt
 to send it is refused for the shares first. The approval that preceded it stays
 standing for as long.
+
+#### Wrapping and unwrapping
+
+`almanak ax wrap` and `almanak ax unwrap` convert an exact amount between a chain's
+native asset and its canonical wrapped ERC-20 token (such as AVAX and WAVAX on
+`eip155:43114`, ETH and WETH on Ethereum, Arbitrum, Base, Optimism and Robinhood
+Chain, POL and WPOL on Polygon, and BNB and WBNB on BNB Smart Chain):
+
+```bash
+almanak ax wrap --chain eip155:43114 --amount 100000000000000000 \
+  --wallet /private/operator --public-rpc publicnode \
+  --max-gas-price-wei 50000000000 --max-transaction-fee 5000000000000000
+almanak ax unwrap --chain eip155:43114 --amount 100000000000000000 \
+  --wallet /private/operator --env-file /private/providers.env \
+  --max-gas-price-wei 50000000000 --max-transaction-fee 5000000000000000 --execute
+```
+
+The commands take no `--connector` flag and run on every chain with a verified
+wrapped-native contract pin (`eip155:1`, `eip155:10`, `eip155:56`, `eip155:137`,
+`eip155:4663`, `eip155:8453`, `eip155:42161` and `eip155:43114`). HyperEVM
+(`eip155:999`) has no verified pin and no public endpoint, and is refused before any
+read.
+
+Before planning and again before signing, the command verifies the chain's canonical
+wrapped-native contract at the pinned block against its reviewed address, bytecode hash
+and, for upgradeable proxies (Arbitrum and Robinhood), EIP-1967 implementation address
+and bytecode hash. A difference refuses with `deployment_changed`.
+
+| Action | Call | Value | Approvals | Balance checks before signing |
+| --- | --- | --- | --- | --- |
+| `wrap` | `deposit()` | `--amount` | none | Wallet native balance must cover `--amount` plus `--max-transaction-fee` (`funding_unavailable`), and after preparation `--amount` plus the quoted fee (`precondition_changed`). |
+| `unwrap` | `withdraw(uint256)` | `0` | none | Wallet wrapped token balance must cover `--amount` (`funding_unavailable`), and native balance must cover gas (`gas_budget`). |
+
+Each action plans one transaction (`steps` is `["wrap"]` or `["unwrap"]`), reconciles
+the mined receipt against the chain's wrapped-native events (`Deposit` / `Withdrawal` on
+WETH9 clones, mint / burn `Transfer` on Arbitrum and Robinhood), and reports exact
+`native` and `wrapped` CAIP-19 balances under `position_before` and `position_after`.
+Neither `deposit()` nor `withdraw(uint256)` carries a calldata deadline, so an
+interrupted signed step is resolved through `almanak ax recover` as any other direct
+action, and a maybe-sent step whose current validation fails stops with
+`signed_attempt_unsendable`.
 
 #### Bridges
 
