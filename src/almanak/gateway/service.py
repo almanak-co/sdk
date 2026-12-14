@@ -95,6 +95,10 @@ def coordinator(request) -> str:
     return request.coordinator
 
 
+def is_direct_pending(pending) -> bool:
+    return pending is not None and getattr(pending, "family", None) is None
+
+
 class GatewayService:
     # The last durable authority `check` accepted, held only in this process's memory.
     verified: tuple | None = None
@@ -359,10 +363,10 @@ class GatewayService:
     def dispatch_unscoped(self, method, request, db, state):
         if state.work and method in ROUTED - {"update"}:
             raise ValueError("multi-chain execution requires an explicit chain route")
-        self.check_execution_authority(method, state)
+        self.check_execution_authority(method, state, authorize_broadcast=False)
         return self.dispatch_authorized(method, request, db, state)
 
-    def check_execution_authority(self, method, state):
+    def check_execution_authority(self, method, state, *, authorize_broadcast: bool = True):
         if method in (
             "observe",
             "plan",
@@ -378,9 +382,13 @@ class GatewayService:
                     "integrity", "invalidated execution history requires operator investigation"
                 )
             self.adapter.audit_history(state)
+        if authorize_broadcast and method == "broadcast":
+            self.authorize_broadcast(state)
+
+    def authorize_broadcast(self, state):
         from almanak.gateway.production_config import execution_gas
 
-        if method == "broadcast" and execution_gas(self.config) is not None:
+        if execution_gas(self.config) is not None:
             self.adapter.authorize_submission(state)
 
     def permissions(self, method, request):
@@ -459,33 +467,35 @@ class GatewayService:
     def dispatch_admission(self, method, request, db, state, local):
         from almanak.work import merge
 
-        if (
-            method == "broadcast"
-            and local.pending is not None
-            and getattr(local.pending, "family", None) is None
-        ):
-            # Authority, simulation and budget checks run now; identity, nonce and the send
-            # repeat under the lock against an unchanged pending transaction, and only
-            # while these checks are no older than the lease (`Writes.require_recent`).
-            self.adapter.prepare_submission(local)
-            if is_unsent(local.pending):
-                local = self.record_send(db, state, local)
-            return db.submit(lambda current: self.submit_prepared(db, current, local))
+        if method == "broadcast" and is_direct_pending(local.pending):
+            return self.admit_broadcast(db, state, local)
+        changed, sent = self.admit_locked(method, request, local)
+        after = merge(state, self.route_chain, changed) if self.route_chain else changed
+        after = self.connector.codec.checkpoint.model_validate_json(after.model_dump_json())
+        db.replace(after)
+        return after if method == "family" else sent
+
+    def admit_broadcast(self, db, state, local):
+        # Authority, simulation and budget checks run now; identity, nonce and the send
+        # repeat under the lock against an unchanged pending transaction, and only
+        # while these checks are no older than the lease (`Writes.require_recent`).
+        self.adapter.prepare_submission(local)
+        self.authorize_broadcast(local)
+        if is_unsent(local.pending):
+            local = self.record_send(db, state, local)
+        return db.submit(lambda current: self.submit_prepared(db, current, local))
+
+    def admit_locked(self, method, request, local):
         if method == "family":
             if None in (request.action, request.family_id, request.candidate_index):
                 raise ValueError("family action and candidate identity are required")
             changed = self.adapter.advance_family(
                 local, request.action, request.family_id, request.candidate_index
             )
-            sent = False
-        else:
-            if local.pending is None:
-                raise ValueError("execution requires a durably recorded signed transaction")
-            changed, sent = self.adapter.submit(local)
-        after = merge(state, self.route_chain, changed) if self.route_chain else changed
-        after = self.connector.codec.checkpoint.model_validate_json(after.model_dump_json())
-        db.replace(after)
-        return after if method == "family" else sent
+            return changed, False
+        if local.pending is None:
+            raise ValueError("execution requires a durably recorded signed transaction")
+        return self.adapter.submit(local)
 
     def record_send(self, db, state, local):
         """Durably clear the attempt's never-sent proof before its bytes can leave.

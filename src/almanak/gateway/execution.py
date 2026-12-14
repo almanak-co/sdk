@@ -105,7 +105,6 @@ def can_batch_reads(reader) -> bool:
 
 def submitter_counts(reader, submitter: str) -> list[int]:
     if can_batch_reads(reader):
-        reader.verify_chain()
         raw = reader.batch_many(
             [
                 ("eth_getTransactionCount", [submitter, "latest"]),
@@ -233,14 +232,23 @@ class EvmGateway:
             or state.pending.family is not None
         ):
             return
-        # An observed attempt may already have paid gas. Its retained identity
-        # needs reconciliation rather than another spending reservation.
-        if (
-            self.reader._rpc("eth_getTransactionByHash", [state.pending.tx_hash], allow_none=True)
-            is not None
-        ):
-            return
-        self.refuse_taken_nonce(state)
+        chain = getattr(getattr(self, "reader", None), "chain", None)
+        current = (
+            memoized(("submission", chain, state.pending.tx_hash, "current"))
+            if chain is not None
+            else None
+        )
+        if current is None:
+            # An observed attempt may already have paid gas. Its retained identity
+            # needs reconciliation rather than another spending reservation.
+            if (
+                self.reader._rpc(
+                    "eth_getTransactionByHash", [state.pending.tx_hash], allow_none=True
+                )
+                is not None
+            ):
+                return
+            self.refuse_taken_nonce(state)
         self.validate_fee_budget(state, state.pending, self.payer_balance(state))
 
     def refuse_taken_nonce(self, state) -> None:
@@ -271,10 +279,10 @@ class EvmGateway:
         read that way here too: this is a check before the attempt's bytes are sent.
         """
         pending = state.pending
-        reader = getattr(self, "reader", None)
+        chain = getattr(getattr(self, "reader", None), "chain", None)
         tx_hash = getattr(pending, "tx_hash", None)
-        if reader is not None and tx_hash is not None:
-            current = memoized(("submission", reader.chain, tx_hash, "current"))
+        if chain is not None and tx_hash is not None:
+            current = memoized(("submission", chain, tx_hash, "current"))
             if current is not None:
                 return current.native_balance
         if self.own_observer(pending) is None:

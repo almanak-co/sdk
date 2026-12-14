@@ -24,10 +24,15 @@ def replay(raw, chain):
         json.dumps([r["method"], r["params"]], sort_keys=True): r["result"] for r in raw["reads"]
     }
 
+    def answer(item):
+        result = rows[json.dumps([item["method"], item["params"]], sort_keys=True)]
+        return {"jsonrpc": "2.0", "id": item["id"], "result": result}
+
     def respond(request):
         body = json.loads(request.content)
-        result = rows[json.dumps([body["method"], body["params"]], sort_keys=True)]
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+        if isinstance(body, list):
+            return httpx.Response(200, json=[answer(item) for item in body])
+        return httpx.Response(200, json=answer(body))
 
     client = httpx.Client(transport=httpx.MockTransport(respond))
     return client, EthereumReader(chain, "https://archive.invalid", client=client)

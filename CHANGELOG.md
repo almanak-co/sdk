@@ -44,6 +44,19 @@ its changelog is on the `v2` branch.
   command. The result is the command's reading of one block, not on-chain enforcement.
 
 ### Fixed
+- Phase 2 hot-path RPC batching and request-scope memoization cut remaining sequential
+  round trips on `observe`, `plan`, `sign`, and `broadcast`: `GatewayService` runs
+  `prepare_submission` before `authorize_submission` on `broadcast` (both unscoped and
+  chain-scoped) so `payer_balance` reuses the validated current snapshot without a
+  duplicate `observe()` pass or extra nonce/hash reads; `op_fees.pinned_parameters`
+  batches its 16 pinned OP Stack reads into 2 JSON-RPC batches (14 + 2) and memoizes
+  `FjordParameters` per `(chain, block.hash)` within a request scope;
+  `evm_revision.read_matching_code` memoizes verified contract code per
+  `(chain, block.hash, address, revisions)` within a request scope while still enforcing
+  block pinning; `EthereumReader.batch_calls` batches pinned ABI-encoded `eth_call`
+  waves with canonical decoding; and V3-family and Uniswap V4 snapshots batch native
+  balance, token balances, and ERC-20/Permit2 allowances into 1 JSON-RPC batch instead
+  of 7 or 9 sequential calls (#97).
 - Author source reads (`strategy.py`, `parameters.py`, `dashboard.py`) refuse symbolic
   links, non-regular files and sources exceeding the worker byte cap before compiling
   or AST inspection, closing host-file disclosure into the sandbox.

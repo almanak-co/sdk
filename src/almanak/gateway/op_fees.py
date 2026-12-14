@@ -5,12 +5,21 @@ The GasPriceOracle unsigned-transaction API adds signature padding; the mined
 calculation instead compresses the actual signed bytes without that padding.
 """
 
-from typing import Literal
+from collections.abc import Sequence
+from typing import Any, Literal
 
 from eth_utils import keccak
 
-from almanak.gateway.ethereum import DataError, EthereumReader
+from almanak.gateway.ethereum import (
+    DataError,
+    EthCall,
+    EthereumReader,
+    Reverted,
+    decode_calls,
+    encode_calls,
+)
 from almanak.gateway.fastlz import compressed_size
+from almanak.gateway.request_scope import once
 from almanak.models import Block, Model, UInt
 
 GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000f"
@@ -62,19 +71,59 @@ class FjordParameters(Model):
         return gas_used * self.operator_fee_scalar // 10**6 + self.operator_fee_constant
 
 
-def verify_revision(reader: EthereumReader, block: Block, contract: str) -> None:
-    selector = {"blockHash": block.hash, "requireCanonical": True}
-    proxy = reader._rpc("eth_getCode", [contract, selector])
-    slot = reader._rpc("eth_getStorageAt", [contract, IMPLEMENTATION_SLOT, selector])
+OP_CONTRACTS = tuple(IMPLEMENTATION_HASHES)
+OP_CALLS = (
+    EthCall(GAS_PRICE_ORACLE, "version()", outputs=("string",)),
+    EthCall(GAS_PRICE_ORACLE, "isFjord()", outputs=("bool",)),
+    EthCall(GAS_PRICE_ORACLE, "isIsthmus()", outputs=("bool",)),
+    EthCall(GAS_PRICE_ORACLE, "isJovian()", outputs=("bool",)),
+    EthCall(GAS_PRICE_ORACLE, "l1BaseFee()"),
+    EthCall(GAS_PRICE_ORACLE, "blobBaseFee()"),
+    EthCall(GAS_PRICE_ORACLE, "baseFeeScalar()"),
+    EthCall(GAS_PRICE_ORACLE, "blobBaseFeeScalar()"),
+    EthCall(L1_BLOCK, "operatorFeeScalar()"),
+    EthCall(L1_BLOCK, "operatorFeeConstant()"),
+)
+
+
+def implementation_address(slot: str) -> str:
     if len(slot) != 66 or int(slot[2:26], 16) != 0:
         raise DataError("unsupported_fee_revision", "invalid OP fee implementation slot")
-    code = reader._rpc("eth_getCode", ["0x" + slot[-40:], selector])
+    return "0x" + slot[-40:]
+
+
+def check_revision_hashes(contract: str, proxy: str, code: str) -> None:
     hashes = (keccak(bytes.fromhex(proxy[2:])).hex(), keccak(bytes.fromhex(code[2:])).hex())
     implementations = (
         L1_BLOCK_REVISIONS if contract == L1_BLOCK else (IMPLEMENTATION_HASHES[contract],)
     )
     if hashes[0] != PROXY_HASH or hashes[1] not in implementations:
         raise DataError("unsupported_fee_revision", "unverified OP fee contract revision")
+
+
+def verify_revision(reader: EthereumReader, block: Block, contract: str) -> None:
+    selector = {"blockHash": block.hash, "requireCanonical": True}
+    proxy = reader._rpc("eth_getCode", [contract, selector])
+    slot = reader._rpc("eth_getStorageAt", [contract, IMPLEMENTATION_SLOT, selector])
+    code = reader._rpc("eth_getCode", [implementation_address(slot), selector])
+    check_revision_hashes(contract, proxy, code)
+
+
+def build_parameters(block: Block, decoded: Sequence[tuple[Any, ...]]) -> FjordParameters:
+    version = decoded[0][0]
+    flags = (decoded[1][0], decoded[2][0], decoded[3][0])
+    if version != "1.6.0" or flags != (True, True, True):
+        raise DataError("unsupported_fee_revision", "OP fee calculation requires verified Jovian")
+    return FjordParameters(
+        block=block,
+        revision="jovian",
+        l1_base_fee=decoded[4][0],
+        blob_base_fee=decoded[5][0],
+        base_fee_scalar=decoded[6][0],
+        blob_base_fee_scalar=decoded[7][0],
+        operator_fee_scalar=decoded[8][0],
+        operator_fee_constant=decoded[9][0],
+    )
 
 
 def read_parameters(reader: EthereumReader, block: Block) -> FjordParameters:
@@ -89,34 +138,51 @@ def read_parameters(reader: EthereumReader, block: Block) -> FjordParameters:
 
 
 def pinned_parameters(reader: EthereumReader, block: Block) -> FjordParameters:
+    chain = getattr(reader, "chain", None)
+    if chain is not None:
+        return once(("op_fees", chain, block.hash), lambda: _read_pinned(reader, block))
+    return _read_pinned(reader, block)
+
+
+def _read_pinned(reader: EthereumReader, block: Block) -> FjordParameters:
     if reader.pin_block(block.number) != block:
         raise DataError("reorganization", "OP fee parameter block is no longer canonical")
-    for contract in IMPLEMENTATION_HASHES:
+    if hasattr(reader, "batch_many"):
+        return _read_pinned_batched(reader, block)
+    return _read_pinned_sequential(reader, block)
+
+
+def _read_pinned_batched(reader: EthereumReader, block: Block) -> FjordParameters:
+    selector = {"blockHash": block.hash, "requireCanonical": True}
+    header_reads: list[tuple[str, list[Any]]] = [
+        call
+        for contract in OP_CONTRACTS
+        for call in (
+            ("eth_getCode", [contract, selector]),
+            ("eth_getStorageAt", [contract, IMPLEMENTATION_SLOT, selector]),
+        )
+    ]
+    try:
+        wave1 = reader.batch_many([*header_reads, *encode_calls(OP_CALLS, block)])
+    except Reverted:
+        for contract in OP_CONTRACTS:
+            verify_revision(reader, block, contract)
+        raise
+    proxies = (wave1[0], wave1[2])
+    implementations = tuple(implementation_address(slot) for slot in (wave1[1], wave1[3]))
+    codes = reader.batch_many([("eth_getCode", [addr, selector]) for addr in implementations])
+    for contract, proxy, code in zip(OP_CONTRACTS, proxies, codes, strict=True):
+        check_revision_hashes(contract, proxy, code)
+    return build_parameters(block, decode_calls(OP_CALLS, wave1[4:]))
+
+
+def _read_pinned_sequential(reader: EthereumReader, block: Block) -> FjordParameters:
+    for contract in OP_CONTRACTS:
         verify_revision(reader, block, contract)
-    version = reader.call(GAS_PRICE_ORACLE, "version()", block, outputs=("string",))[0]
-    flags = tuple(
-        reader.call(GAS_PRICE_ORACLE, name, block, outputs=("bool",))[0]
-        for name in ("isFjord()", "isIsthmus()", "isJovian()")
-    )
-    if version != "1.6.0" or flags != (True, True, True):
-        raise DataError("unsupported_fee_revision", "OP fee calculation requires verified Jovian")
-    fields = {
-        "l1_base_fee": "l1BaseFee()",
-        "blob_base_fee": "blobBaseFee()",
-        "base_fee_scalar": "baseFeeScalar()",
-        "blob_base_fee_scalar": "blobBaseFeeScalar()",
-    }
-    values = {
-        field: reader.call(GAS_PRICE_ORACLE, signature, block)[0]
-        for field, signature in fields.items()
-    }
-    return FjordParameters(
-        block=block,
-        revision="jovian",
-        **values,
-        operator_fee_scalar=reader.call(L1_BLOCK, "operatorFeeScalar()", block)[0],
-        operator_fee_constant=reader.call(L1_BLOCK, "operatorFeeConstant()", block)[0],
-    )
+    decoded = [
+        reader.call(call.to, call.signature, block, outputs=call.outputs) for call in OP_CALLS
+    ]
+    return build_parameters(block, decoded)
 
 
 # Signed legacy RLP overhead: nonce, gas price, gas limit, to, value, chain-id

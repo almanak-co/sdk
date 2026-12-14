@@ -1172,3 +1172,539 @@ def test_gateway_timeout_and_read_deadline_scale_with_operator_env(tmp_path, mon
         monkeypatch.setenv(GATEWAY_TIMEOUT_ENV, bad)
         with pytest.raises(ValueError, match=GATEWAY_TIMEOUT_ENV):
             gateway_timeout_seconds()
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_gateway_service_broadcast_reuses_validated_current_snapshot(tmp_path, monkeypatch, scoped):
+    """End-to-end GatewayService broadcast populates the current snapshot before budget checks."""
+    from almanak.gateway.execution import EvmGateway
+    from almanak.gateway.request_scope import request_scope
+    from almanak.gateway.routing import ChainRouter
+    from tests.test_expired_attempt_release import fenced_service, v4_attempt
+
+    state, pending, _ = v4_attempt("swap", unsent=True)
+    chain = pending.operation.target.fund.chain
+    submitter = state.config.accounts.binding(pending.operation.account).profile.submitter
+    rpc_log = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        items = body if isinstance(body, list) else [body]
+        rows = []
+        for item in items:
+            rpc_log.append(item["method"])
+            method = item["method"]
+            if method == "eth_getTransactionByHash":
+                result = None
+            elif method == "eth_getTransactionCount":
+                result = hex(pending.nonce)
+            elif method == "eth_sendRawTransaction":
+                result = pending.tx_hash
+            else:
+                raise AssertionError(f"unexpected RPC {method}")
+            rows.append({"jsonrpc": "2.0", "id": item["id"], "result": result})
+        return httpx.Response(200, json=rows if isinstance(body, list) else rows[0])
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    try:
+        reader = EthereumReader(chain, "https://fixture.invalid", client=client)
+        adapter = object.__new__(EvmGateway)
+        adapter.reader = reader
+        adapter.config = state.config
+        adapter.guard = lambda: None
+        adapter.audit_history = lambda _s: None
+        adapter.validate_pending = lambda _p: None
+        adapter.verify_authority = lambda _perm, _acct: None
+        adapter.expired_at_head = lambda _op: False
+        observe_calls = []
+        validate_calls = []
+        budget_balances = []
+        adapter.observe = lambda s: observe_calls.append(s) or ()
+        adapter.own_observer = lambda _p: None
+
+        def validate_current(p):
+            validate_calls.append(p.tx_hash)
+            return SimpleNamespace(native_balance=pending.before.native_balance)
+
+        adapter.validate_current = validate_current
+        adapter.validate_fee_budget = lambda _s, _p, bal: budget_balances.append(bal)
+
+        # Enable execution_gas so authorize_submission runs on broadcast.
+        monkeypatch.setattr(
+            "almanak.gateway.production_config.execution_gas", lambda _cfg: object()
+        )
+        monkeypatch.setattr("almanak.gateway.execution.execution_gas", lambda _cfg: object())
+
+        if scoped:
+            service = fenced_service(tmp_path, state, adapter)
+            service.backend = ChainRouter(state.config, {chain: lambda: adapter})
+            monkeypatch.setattr("almanak.gateway.scoped_service.project", lambda s, _c: s)
+            monkeypatch.setattr("almanak.work.project", lambda s, _c: s)
+            monkeypatch.setattr("almanak.work.merge", lambda _s, _c, local: local)
+        else:
+            service = fenced_service(tmp_path, state, adapter)
+
+        request = SimpleNamespace(coordinator="coordinator", chain=chain if scoped else None)
+        body = service.journal.read_fenced("coordinator")
+        commit = service.fenced_commit(request)
+        with request_scope():
+            result, failure = service.run_fenced("broadcast", request, body, commit, durable=commit)
+        assert failure is None and result is True
+        # observe() was never called; validate_current ran once and fed payer_balance.
+        assert observe_calls == []
+        assert validate_calls == [pending.tx_hash]
+        assert budget_balances == [pending.before.native_balance]
+        # authorize_submission skips eth_getTransactionByHash (2 total: prepare + broadcast).
+        assert rpc_log.count("eth_getTransactionByHash") == 2
+        assert rpc_log.count("eth_sendRawTransaction") == 1
+        assert submitter.address is not None
+
+        # A budget refusal stops before clearing unsent or sending bytes.
+        state2, _, _ = v4_attempt("swap", unsent=True)
+        refused_dir = tmp_path / "refused"
+        refused_dir.mkdir()
+        service2 = fenced_service(refused_dir, state2, adapter)
+        rpc_log.clear()
+
+        def refuse_budget(_s, _p, _bal):
+            raise DataError("gas_budget", "payer balance cannot cover execution")
+
+        adapter.validate_fee_budget = refuse_budget
+        req2 = SimpleNamespace(coordinator="coordinator", chain=None)
+        body2 = service2.journal.read_fenced("coordinator")
+        commit2 = service2.fenced_commit(req2)
+        with request_scope(), pytest.raises(DataError, match="cannot cover execution") as refused:
+            service2.run_fenced("broadcast", req2, body2, commit2, durable=commit2)
+        assert refused.value.kind == "gas_budget"
+        assert "eth_sendRawTransaction" not in rpc_log
+        assert service2.journal.load().pending.unsent is True
+    finally:
+        client.close()
+
+
+def test_op_fees_pinned_parameters_batches_into_two_waves_and_memoizes_in_scope():
+    import gzip
+    from pathlib import Path
+
+    from almanak.gateway.op_fees import (
+        GAS_PRICE_ORACLE,
+        IMPLEMENTATION_SLOT,
+        FjordParameters,
+        exposure_bound,
+        pinned_parameters,
+        read_parameters,
+    )
+    from almanak.gateway.request_scope import request_scope
+
+    raw = json.loads(
+        gzip.decompress(
+            (Path(__file__).parent / "fixtures/base-fjord-fee-reads.json.gz").read_bytes()
+        )
+    )
+    case = raw["cases"][0]
+    expected = FjordParameters.model_validate_json(json.dumps(case["parameters"]))
+    rows = {
+        json.dumps([r["method"], r["params"]], sort_keys=True): r["result"] for r in raw["reads"]
+    }
+    batch_sizes: list[int] = []
+
+    def answer(item):
+        result = rows[json.dumps([item["method"], item["params"]], sort_keys=True)]
+        return {"jsonrpc": "2.0", "id": item["id"], "result": result}
+
+    def respond(request):
+        body = json.loads(request.content)
+        if isinstance(body, list):
+            batch_sizes.append(len(body))
+            return httpx.Response(200, json=[answer(item) for item in body])
+        return httpx.Response(200, json=answer(body))
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    try:
+        reader = EthereumReader(expected.block.chain, "https://archive.invalid", client=client)
+        reader.verify_chain()
+        with request_scope() as scope:
+            first = read_parameters(reader, expected.block)
+            assert first == expected
+            # 1 pin_block + 1 batch of 14 (proxies, slots, 10 calls) + 1 batch of 2 (impl codes).
+            assert batch_sizes == [14, 2]
+            assert scope.round_trips == 3
+            # Repeat reads and exposure_bound at the same block inside one request do 0 RPCs.
+            second = read_parameters(reader, expected.block)
+            bound = exposure_bound(reader, expected.block, 250_000, 196, 20_000)
+            assert second == expected and bound > 0
+            assert scope.round_trips == 3
+            assert batch_sizes == [14, 2]
+    finally:
+        client.close()
+
+    # Sequential fallback when a fake reader lacks batch_many (and without `chain`).
+    class SequentialFakeReader:
+        def __init__(self):
+            self._pinned = None
+            self.calls = 0
+
+        def pin_block(self, number):
+            assert number == expected.block.number
+            self._pinned = expected.block
+            return expected.block
+
+        def _rpc(self, method, params):
+            self.calls += 1
+            return rows[json.dumps([method, params], sort_keys=True)]
+
+        def call(self, to, signature, block, *, outputs=("uint256",)):
+            from almanak.gateway.ethereum import decode_call, encode_call
+
+            self.calls += 1
+            params = [
+                encode_call(to, signature),
+                {"blockHash": block.hash, "requireCanonical": True},
+            ]
+            raw_value = rows[json.dumps(["eth_call", params], sort_keys=True)]
+            return decode_call(signature, outputs, raw_value)
+
+    fake = SequentialFakeReader()
+    assert pinned_parameters(fake, expected.block) == expected  # type: ignore[arg-type]
+    assert fake.calls == 16
+
+    # Error paths: reorg, invalid slot, non-Jovian flag, and reverting wave 1 on unverified/valid.
+    class BadBlockReader:
+        chain = expected.block.chain
+
+        def pin_block(self, number):
+            return expected.block.model_copy(update={"hash": "0x" + "00" * 32})
+
+    with pytest.raises(DataError, match="no longer canonical"):
+        pinned_parameters(BadBlockReader(), expected.block)  # type: ignore[arg-type]
+
+    def run_mutated(mutate_rows, *, revert_calls=False):
+        mutated = dict(rows)
+        mutate_rows(mutated)
+
+        def answer_mutated(item):
+            if revert_calls and item["method"] == "eth_call":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": item["id"],
+                    "error": {"code": 3, "message": "execution reverted"},
+                }
+            result = mutated[json.dumps([item["method"], item["params"]], sort_keys=True)]
+            return {"jsonrpc": "2.0", "id": item["id"], "result": result}
+
+        def respond_mutated(request):
+            body = json.loads(request.content)
+            if isinstance(body, list):
+                return httpx.Response(200, json=[answer_mutated(i) for i in body])
+            return httpx.Response(200, json=answer_mutated(body))
+
+        with httpx.Client(transport=httpx.MockTransport(respond_mutated)) as c:
+            r = EthereumReader(expected.block.chain, "https://archive.invalid", client=c)
+            return read_parameters(r, expected.block)
+
+    # Invalid implementation slot (non-zero upper bytes).
+    selector = {"blockHash": expected.block.hash, "requireCanonical": True}
+    slot_key = json.dumps(
+        ["eth_getStorageAt", [GAS_PRICE_ORACLE, IMPLEMENTATION_SLOT, selector]], sort_keys=True
+    )
+    with pytest.raises(DataError, match="invalid OP fee implementation slot"):
+        run_mutated(lambda m: m.__setitem__(slot_key, "0x" + "ff" * 32))
+
+    # Non-Jovian contract where eth_call reverts still fails closed with unsupported_fee_revision.
+    code_key = json.dumps(["eth_getCode", [GAS_PRICE_ORACLE, selector]], sort_keys=True)
+    with pytest.raises(DataError, match="unverified OP fee contract revision"):
+        run_mutated(lambda m: m.__setitem__(code_key, "0x00"), revert_calls=True)
+
+    # Verified contract where eth_call unexpectedly reverts propagates Reverted.
+    with pytest.raises(ethereum.Reverted):
+        run_mutated(lambda _m: None, revert_calls=True)
+
+    # Valid code hashes but non-Jovian flag returns False.
+    from almanak.gateway.ethereum import encode_call
+
+    jovian_key = json.dumps(
+        ["eth_call", [encode_call(GAS_PRICE_ORACLE, "isJovian()"), selector]], sort_keys=True
+    )
+    with pytest.raises(DataError, match="requires verified Jovian"):
+        run_mutated(lambda m: m.__setitem__(jovian_key, "0x" + "00" * 32))
+
+
+def test_evm_revision_read_matching_code_memoizes_in_request_scope():
+    from almanak.connectors.evm_revision import read_code, read_matching_code
+    from almanak.gateway.request_scope import request_scope
+
+    code_bytes = bytes.fromhex("6000600055" + "00" * 32)
+    code_hex = "0x" + code_bytes.hex()
+    expected = {
+        "runtime_length": len(code_bytes),
+        "immutables": {"slot": [{"start": 5, "length": 32}]},
+        "normalized_code_hash": "0x" + keccak(code_bytes).hex(),
+    }
+    other_expected = {
+        "runtime_length": len(code_bytes),
+        "immutables": {},
+        "normalized_code_hash": "0x" + keccak(code_bytes).hex(),
+    }
+    chain = FakeChain(START + 2)
+    code_calls = []
+    answer_code = [code_hex]
+
+    def respond(request):
+        body = json.loads(request.content)
+        method, params = body["method"], body["params"]
+        if method == "eth_getCode":
+            code_calls.append((params[0], params[1]["blockHash"]))
+            result = answer_code[0]
+        else:
+            result = chain.result(method, params)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    try:
+        reader = EthereumReader(MAINNET, "https://fixture.invalid", client=client)
+        block1 = reader.pin_block(START + 1)
+        addr_a = "0x" + "aa" * 20
+        addr_b = "0x" + "bb" * 20
+        with request_scope():
+            vals1, id1 = read_code(reader, addr_a, block1, expected, "pool")
+            vals1["slot"] = 999  # Mutating returned dict must not corrupt memo.
+            vals2, id2 = read_code(reader, addr_a, block1, expected, "pool")
+            _, vals3, id3 = read_matching_code(reader, addr_a, block1, (("pool", expected),))
+            assert vals2 == {"slot": 0} and vals3 == {"slot": 0}
+            assert id1 == id2 == id3
+            assert len(code_calls) == 1
+
+            # Different revision spec (same role name) or address misses memo cleanly.
+            read_code(reader, addr_a, block1, other_expected, "pool")
+            read_code(reader, addr_b, block1, expected, "pool")
+            assert len(code_calls) == 3
+
+            # Pinning a different block still enforces block_mismatch even for a memoized block.
+            block2 = reader.pin_block(START + 2)
+            with pytest.raises(DataError, match="pinned block"):
+                read_code(reader, addr_a, block1, expected, "pool")
+            read_code(reader, addr_a, block2, expected, "pool")
+            assert len(code_calls) == 4
+
+            # Failures are never cached.
+            answer_code[0] = "0x00"
+            addr_c = "0x" + "cc" * 20
+            with pytest.raises(DataError, match="runtime length"):
+                read_code(reader, addr_c, block2, expected, "pool")
+            answer_code[0] = code_hex
+            read_code(reader, addr_c, block2, expected, "pool")
+            assert len(code_calls) == 6
+    finally:
+        client.close()
+
+
+def test_ethereum_reader_batch_calls_encodes_decodes_and_enforces_pinning():
+    from eth_abi import encode
+
+    from almanak.gateway.ethereum import EthCall
+    from almanak.gateway.request_scope import request_scope
+
+    chain = FakeChain(START + 2)
+    target = "0x" + "11" * 20
+    batch_sizes: list[int] = []
+    responses = {
+        "0x" + keccak(text="balanceOf(address)")[:4].hex(): "0x" + encode(["uint256"], [123]).hex(),
+        "0x" + keccak(text="version()")[:4].hex(): "0x" + encode(["string"], ["1.6.0"]).hex(),
+        "0x" + keccak(text="allowance(address,address,address)")[:4].hex(): "0x"
+        + encode(["uint160", "uint48", "uint48"], [500, 1_700_000_000, 3]).hex(),
+    }
+
+    def answer(item):
+        method, params = item["method"], item["params"]
+        if method == "eth_call":
+            selector = params[0]["data"][:10]
+            result = responses[selector]
+        else:
+            result = chain.result(method, params)
+        return {"jsonrpc": "2.0", "id": item["id"], "result": result}
+
+    def respond(request):
+        body = json.loads(request.content)
+        if isinstance(body, list):
+            batch_sizes.append(len(body))
+            return httpx.Response(200, json=[answer(i) for i in body])
+        return httpx.Response(200, json=answer(body))
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    try:
+        reader = EthereumReader(MAINNET, "https://fixture.invalid", client=client)
+        block = reader.pin_block(START + 1)
+        assert reader.batch_calls([], block) == []
+        calls = [
+            EthCall(target, "balanceOf(address)", ("address",), (target,)),
+            EthCall(target, "version()", outputs=("string",)),
+            EthCall(
+                target,
+                "allowance(address,address,address)",
+                ("address", "address", "address"),
+                (target, target, target),
+                ("uint160", "uint48", "uint48"),
+            ),
+        ]
+        with request_scope() as scope:
+            decoded = reader.batch_calls(calls, block)
+        assert decoded == [(123,), ("1.6.0",), (500, 1_700_000_000, 3)]
+        assert batch_sizes == [3] and scope.round_trips == 1
+
+        # Unpinned block and chain mismatch fail closed.
+        other_block = block.model_copy(update={"number": START + 2, "hash": "0x" + "99" * 32})
+        with pytest.raises(DataError, match="pin this block"):
+            reader.batch_calls(calls, other_block)
+        other_chain = Chain(chain_id=ChainId("eip155:8453"), environment="mainnet")
+        with pytest.raises(DataError, match="another chain"):
+            reader.batch_calls(calls, block.model_copy(update={"chain": other_chain}))
+
+        # Malformed ABI return fails closed as DataError("abi", ...).
+        responses["0x" + keccak(text="version()")[:4].hex()] = "0x1234"
+        with pytest.raises(DataError, match="invalid ABI response") as refused:
+            reader.batch_calls(calls, block)
+        assert refused.value.kind == "abi"
+    finally:
+        client.close()
+
+
+def test_v3_and_v4_account_state_batch_balances_and_allowances_into_one_round_trip():
+    from eth_abi import encode
+
+    from almanak.caip import AssetType
+    from almanak.connectors.uniswap_v4 import observations as v4_obs
+    from almanak.connectors.uniswap_v4.state import Allowance as V4Allowance
+    from almanak.connectors.v3_pool_observations import Observations as V3Observations
+    from almanak.connectors.v3_pool_positions import Allowance as V3Allowance
+    from almanak.gateway.request_scope import request_scope
+    from almanak.models import Account, AssetAmount
+
+    chain = FakeChain(START + 1)
+    token0 = AssetType("eip155:1/erc20:0x" + "11" * 20)
+    token1 = AssetType("eip155:1/erc20:0x" + "22" * 20)
+    fund = Account(chain=MAINNET, address="0x" + "aa" * 20)
+    submitter = Account(chain=MAINNET, address="0x" + "bb" * 20)
+    router = "0x" + "33" * 20
+    manager = "0x" + "44" * 20
+    permit2 = "0x" + "55" * 20
+
+    bal_sel = "0x" + keccak(text="balanceOf(address)")[:4].hex()
+    erc20_allow_sel = "0x" + keccak(text="allowance(address,address)")[:4].hex()
+    permit2_sel = "0x" + keccak(text="allowance(address,address,address)")[:4].hex()
+
+    def eval_call(to, data):
+        sel = data[:10]
+        if sel == bal_sel:
+            return "0x" + encode(["uint256"], [100 if to == token0.reference else 200]).hex()
+        if sel == erc20_allow_sel:
+            spender = "0x" + data[-40:]
+            amount = {router: 10, manager: 20, permit2: 30}[spender]
+            if to == token1.reference:
+                amount += 1000
+            return "0x" + encode(["uint256"], [amount]).hex()
+        if sel == permit2_sel:
+            token_addr = "0x" + data[10 + 64 + 24 : 10 + 128]
+            spender = "0x" + data[-40:]
+            base = 100 if token_addr == token0.reference else 200
+            extra = 1 if spender == router else 2
+            return "0x" + encode(["uint160", "uint48", "uint48"], [base + extra, 9999, extra]).hex()
+        raise AssertionError((to, data))
+
+    batch_sizes: list[int] = []
+
+    def answer(item):
+        method, params = item["method"], item["params"]
+        if method == "eth_getBalance":
+            result = hex(777)
+        elif method == "eth_call":
+            result = eval_call(params[0]["to"], params[0]["data"])
+        else:
+            result = chain.result(method, params)
+        return {"jsonrpc": "2.0", "id": item["id"], "result": result}
+
+    def respond(request):
+        body = json.loads(request.content)
+        if isinstance(body, list):
+            batch_sizes.append(len(body))
+            return httpx.Response(200, json=[answer(i) for i in body])
+        return httpx.Response(200, json=answer(body))
+
+    class FakeSequentialReader:
+        def __init__(self):
+            self.calls = 0
+
+        def _rpc(self, method, params):
+            self.calls += 1
+            assert method == "eth_getBalance"
+            return hex(777)
+
+        def call(self, to, signature, block, *, inputs=(), args=(), outputs=("uint256",)):
+            from almanak.gateway.ethereum import decode_call, encode_call
+
+            self.calls += 1
+            payload = encode_call(to, signature, inputs, args)
+            return decode_call(signature, outputs, eval_call(payload["to"], payload["data"]))
+
+    from almanak.connectors import v3_pool_reader
+
+    v3_obs = V3Observations(
+        snapshot_type=SimpleNamespace,  # type: ignore[arg-type]
+        ownership_type=SimpleNamespace,  # type: ignore[arg-type]
+        quote_type=SimpleNamespace,  # type: ignore[arg-type]
+        reads=v3_pool_reader,
+        verify_periphery=lambda *_: None,
+    )
+    target = SimpleNamespace(
+        assets=(token0, token1),
+        fund=fund,
+        contracts=SimpleNamespace(router=router, position_manager=manager, permit2=permit2),
+    )
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    try:
+        reader = EthereumReader(MAINNET, "https://fixture.invalid", client=client)
+        block = reader.pin_block(START + 1)
+
+        # V3: 1 batch of 7 calls instead of 7 sequential round trips.
+        with request_scope() as v3_scope:
+            v3_batched = v3_obs.account_state(reader, target, submitter, block)
+        assert v3_scope.round_trips == 1 and batch_sizes == [7]
+        fake_v3 = FakeSequentialReader()
+        v3_seq = v3_obs.account_state(fake_v3, target, submitter, block)
+        assert fake_v3.calls == 7
+        assert v3_batched == v3_seq
+        assert v3_batched == (
+            777,
+            (AssetAmount(asset=token0, amount=100), AssetAmount(asset=token1, amount=200)),
+            (
+                V3Allowance(asset=token0, spender=router, amount=10),
+                V3Allowance(asset=token0, spender=manager, amount=20),
+                V3Allowance(asset=token1, spender=router, amount=1010),
+                V3Allowance(asset=token1, spender=manager, amount=1020),
+            ),
+        )
+
+        # V4: 1 batch of 9 calls instead of 9 sequential round trips.
+        batch_sizes.clear()
+        with request_scope() as v4_scope:
+            v4_batched = v4_obs.account_state(reader, target, submitter, block)
+        assert v4_scope.round_trips == 1 and batch_sizes == [9]
+        fake_v4 = FakeSequentialReader()
+        v4_seq = v4_obs.account_state(fake_v4, target, submitter, block)
+        assert fake_v4.calls == 9
+        assert v4_batched == v4_seq
+        assert v4_batched == (
+            777,
+            AssetAmount(asset=token0, amount=100),
+            AssetAmount(asset=token1, amount=200),
+            (
+                V4Allowance(asset=token0, spender=permit2, amount=30),
+                V4Allowance(asset=token0, spender=router, amount=101, expiration=9999, nonce=1),
+                V4Allowance(asset=token0, spender=manager, amount=102, expiration=9999, nonce=2),
+                V4Allowance(asset=token1, spender=permit2, amount=1030),
+                V4Allowance(asset=token1, spender=router, amount=201, expiration=9999, nonce=1),
+                V4Allowance(asset=token1, spender=manager, amount=202, expiration=9999, nonce=2),
+            ),
+        )
+    finally:
+        client.close()
