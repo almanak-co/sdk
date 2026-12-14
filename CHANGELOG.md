@@ -30,6 +30,22 @@ its changelog is on the `v2` branch.
   agent both.
 
 ### Changed
+- `almanak ax open-liquidity` on Uniswap V4 sizes its mint for the stated
+  `--slippage-bps` in both directions: the liquidity is the most the stated amounts
+  cover at both edges of the slippage around the price the mint step is planned at, and
+  neither maximum exceeds a stated amount. The mint was sized at the planned price
+  itself, where the currency that limits the liquidity is taken whole, so any move of
+  the price towards that currency reverted it with `MaximumAmountExceeded`. The minted
+  position is smaller than before for the same amounts and the rest stays in the
+  wallet: by about half the slippage in a range much wider than the slippage, and by
+  far more in a narrow one, about 8% at 50 basis points in a range of 6% either side
+  and half or more in a roughly centered range where the slippage reaches both bounds
+  and the stated amounts are in the proportion the range takes at the price. In an
+  off-center range where one amount is larger than that proportion needs, the other
+  sets the size and the cut can be smaller, about 9% in one such case. One amount
+  stated for a range beside the price is a one-sided order as before: the mint is for
+  all that amount covers and reverts once the price has entered the range.
+  A price beyond the slippage is refused as before. Strategy runs are unchanged (#62).
 - Unverified PancakeSwap V3 liquidity-mining callback refusals now include the pool
   address, callback address, bytecode length, keccak code hash, and verified revision
   names (`lm_v4, lm_v1`) in both the error message and structured `details`, without
@@ -44,6 +60,16 @@ its changelog is on the `v2` branch.
   command. The result is the command's reading of one block, not on-chain enforcement.
 
 ### Fixed
+- `almanak ax open-liquidity` on Uniswap V4 approves the stated `--amount0` and
+  `--amount1` once: the ERC-20 approval to Permit2 and the Permit2 allowance to the
+  position manager. Each step approved the most its own observation let the mint take,
+  an amount that follows the pool price, so a price that moved between two steps
+  planned another approval, without a bound of its own: one mint was reported after 29
+  approvals. A wallet with no allowance now sends two approvals per token and the mint.
+  The mint's own maximums are unchanged. The approval left standing after a command
+  that ended before its mint is the stated amount, where it was that observation's
+  smaller maximum; the spenders are the same, and `ax revoke-exchange` clears it.
+  Strategy runs are unchanged (#62).
 - Author source reads (`strategy.py`, `parameters.py`, `dashboard.py`) refuse symbolic
   links, non-regular files and sources exceeding the worker byte cap before compiling
   or AST inspection, closing host-file disclosure into the sandbox.
