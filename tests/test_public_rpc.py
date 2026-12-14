@@ -509,6 +509,7 @@ def test_a_preview_on_a_public_endpoint_proves_the_endpoint_before_resolving(mon
         max_gas_price_wei=5,
         max_transaction_fee=9,
         max_gas_limit=None,
+        base_fee_multiplier_bps=None,
     )
     request = SimpleNamespace(chain=ETHEREUM)
     wallet = {"account": "wallet", "address": "0x" + "ab" * 20}
@@ -575,6 +576,7 @@ def test_a_direct_action_resolves_its_market_through_a_late_served_head(
         max_gas_price_wei=1,
         max_transaction_fee=1,
         max_gas_limit=None,
+        base_fee_multiplier_bps=None,
     )
     request = SimpleNamespace(chain=ETHEREUM)
     wallet = {"account": "wallet", "address": "0x" + "ab" * 20}
