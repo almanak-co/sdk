@@ -51,6 +51,18 @@ jobs:
     outputs:
       references: ${{ steps.matrix.outputs.references }}
     steps:
+      # Fail fast before checkout, matrix resolution, or runner fan-out when
+      # the repository Actions secret is missing.
+      - name: Verify provider secret
+        env:
+          ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ALCHEMY_API_KEY" ]; then
+            echo "::error::the ALCHEMY_API_KEY secret is not available to this run; configure it in repository Actions secrets"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -182,7 +194,7 @@ jobs:
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
         run: |
           set -euo pipefail
-          if [ -d artifacts ] && grep -rqF -- "$ALCHEMY_API_KEY" artifacts fork-qualification.log fork-qualification.xml 2>/dev/null; then
+          if [ -n "$ALCHEMY_API_KEY" ] && [ -d artifacts ] && grep -rqF -- "$ALCHEMY_API_KEY" artifacts fork-qualification.log fork-qualification.xml 2>/dev/null; then
             echo "::error::retained evidence contains the provider key; nothing is uploaded"
             rm -rf artifacts fork-qualification.log fork-qualification.xml
             exit 1

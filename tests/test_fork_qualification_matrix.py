@@ -361,3 +361,30 @@ def test_the_weekly_schedule_derives_its_selection_and_reports_failures():
     assert "secrets." not in str(report)
     for command in ("gh issue create", "gh issue comment", "gh issue close", "exit 1"):
         assert command in step["run"]
+
+
+def test_the_workflow_preflights_the_provider_secret_and_guards_empty_grep():
+    workflow = yaml.load(
+        (ROOT / ".github/workflows/fork_qualification.yml").read_text(), Loader=yaml.BaseLoader
+    )
+    select_steps = workflow["jobs"]["select"]["steps"]
+    verify_index = next(
+        i for i, step in enumerate(select_steps) if step.get("name") == "Verify provider secret"
+    )
+    matrix_index = next(i for i, step in enumerate(select_steps) if step.get("id") == "matrix")
+    assert verify_index < matrix_index
+    verify = select_steps[verify_index]
+    assert verify["env"]["ALCHEMY_API_KEY"] == "${{ secrets.ALCHEMY_API_KEY }}"
+    assert 'if [ -z "$ALCHEMY_API_KEY" ]' in verify["run"]
+
+    qualify_steps = workflow["jobs"]["qualify"]["steps"]
+    (write_env,) = (s for s in qualify_steps if s.get("name") == "Write the provider env file")
+    assert write_env["env"]["ALCHEMY_API_KEY"] == "${{ secrets.ALCHEMY_API_KEY }}"
+    assert 'if [ -z "$ALCHEMY_API_KEY" ]' in write_env["run"]
+
+    (refuse,) = (
+        s for s in qualify_steps if s.get("name") == "Refuse evidence that carries the provider key"
+    )
+    assert refuse["env"]["ALCHEMY_API_KEY"] == "${{ secrets.ALCHEMY_API_KEY }}"
+    assert '[ -n "$ALCHEMY_API_KEY" ]' in refuse["run"]
+    assert refuse["run"].index('[ -n "$ALCHEMY_API_KEY" ]') < refuse["run"].index("grep -rqF")
