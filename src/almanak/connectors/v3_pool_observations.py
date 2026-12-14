@@ -166,9 +166,11 @@ def rebalance_request(owned, pool):
 def rebalance_amount(owned, pool):
     """The single swap that leaves inventory in the ratio a centred position consumes.
 
-    Solves for the input that makes both inventories deplete together at the current
-    price, so the following addition wastes neither asset; the quoted output replaces
-    the spot price before the strategy decides.
+    Solves for the input that makes both inventories deplete together at the price
+    the swap itself leaves behind, so the following addition wastes neither asset.
+    Sizing at the pre-swap spot is only right in a wide band: inside a band as
+    narrow as one tick spacing the ratio the position consumes turns sharply with
+    the price, and the swap's own impact leaves most of one asset unspent.
     """
     from fractions import Fraction
 
@@ -177,7 +179,8 @@ def rebalance_amount(owned, pool):
     target = owned.target
     selected = target.band.centered(pool.tick, target.pool.tick_spacing)
     price = pool.sqrt_price_x96
-    unit0, unit1 = amounts(2**96, price, sqrt_at_tick(selected.lower), sqrt_at_tick(selected.upper))
+    lower, upper = sqrt_at_tick(selected.lower), sqrt_at_tick(selected.upper)
+    unit0, unit1 = amounts(2**96, price, lower, upper)
     held0, held1 = owned.inventory0.amount, owned.inventory1.amount
     if unit1 == 0:
         amount, asset = held1, owned.inventory1.asset
@@ -192,8 +195,54 @@ def rebalance_amount(owned, pool):
             amount, asset = int(surplus0 / (unit1 + unit0 * spot)), owned.inventory0.asset
         else:
             amount, asset = int(-surplus0 / (unit0 + unit1 / spot)), owned.inventory1.asset
+        liquidity = getattr(pool, "liquidity", 0)
+        if liquidity:
+            amount = _impact_amount(
+                price,
+                lower,
+                upper,
+                held0,
+                held1,
+                asset == owned.inventory0.asset,
+                liquidity,
+                target.pool.fee,
+            )
     amount = min(amount, held0 if asset == owned.inventory0.asset else held1)
     return AssetAmount(asset=asset, amount=amount) if amount > 0 else None
+
+
+def _impact_amount(price, lower, upper, held0, held1, sell0, liquidity, fee):
+    """The gross input whose swap leaves both inventories depleting together.
+
+    The inventory after the swap and the ratio the position consumes at the price
+    the swap leaves are both functions of the input, and solving them one after
+    the other diverges. Bisection brackets the answer; the pool's current
+    liquidity prices a swap that stays inside the band.
+    """
+    from almanak.connectors.concentrated_math import amount_delta, amounts, next_price
+
+    limit = held0 if sell0 else held1
+
+    def surplus(x):
+        after = x * (1_000_000 - fee) // 1_000_000
+        moved = next_price(price, liquidity, after, sell0)
+        if sell0:
+            bought = amount_delta(price, moved, liquidity, False, up=False)
+            left0, left1 = held0 - x, held1 + bought
+        else:
+            bought = amount_delta(price, moved, liquidity, True, up=False)
+            left0, left1 = held0 + bought, held1 - x
+        unit0, unit1 = amounts(2**96, moved, lower, upper)
+        return left0 * unit1 - left1 * unit0
+
+    low, high = 0, limit
+    while low + 1 < high:
+        middle = (low + high) // 2
+        if (surplus(middle) > 0) == sell0:
+            low = middle
+        else:
+            high = middle
+    return low
 
 
 @dataclass(frozen=True)
