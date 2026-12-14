@@ -1,12 +1,14 @@
 """Uniswap V4 banded liquidity recentres inside an envelope the gateway enforces."""
 
 import json
+from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
 from eth_abi import decode, encode
 
 from almanak.caip import AssetId
+from almanak.connectors.concentrated_math import amount_delta, next_price
 from almanak.connectors.uniswap_v4 import (
     abi,
     backtest,
@@ -428,12 +430,14 @@ def test_rebalance_quote_only_for_band_targets_without_a_position():
     assert rebalance.asset == owned.target.assets[0]
     assert 0 < rebalance.amount < owned.inventory0.amount
     assert "entry_quote" in result
-    unit0, unit1 = amounts(
-        2**96, POOL.sqrt_price_x96, sqrt_at_tick(CENTRED.lower), sqrt_at_tick(CENTRED.upper)
-    )
     remaining0 = owned.inventory0.amount - rebalance.amount
-    received1 = spot_quote(rebalance).output.amount
-    assert abs(remaining0 * unit1 - received1 * unit0) <= unit0 + unit1
+    # The balance the rebalance solves for holds at the price its own swap leaves,
+    # not at the pre-swap spot; the input is an integer, so compare ratios.
+    after = rebalance.amount * (1_000_000 - POOL.source.fee) // 1_000_000
+    moved = next_price(POOL.sqrt_price_x96, POOL.liquidity, after, True)
+    received1 = amount_delta(POOL.sqrt_price_x96, moved, POOL.liquidity, False, up=False)
+    unit0, unit1 = amounts(2**96, moved, sqrt_at_tick(CENTRED.lower), sqrt_at_tick(CENTRED.upper))
+    assert abs(Fraction(remaining0, received1) - Fraction(unit0, unit1)) < Fraction(1, 10**6)
     surplus1 = quotes_for(
         config, owned_for(config, 0, 10**16, entry_complete=True), POOL, spot_quote
     )
