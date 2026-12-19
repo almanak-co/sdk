@@ -27,7 +27,7 @@ jobs:
 
       # A pull request opened with GITHUB_TOKEN does not trigger pull_request
       # workflows, so this branch gets no CI until a human pushes to it.
-      - uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+      - uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           commit-message: "chore: pin Almanak Code ${{ github.event.client_payload.tag }}"
           branch: almanak-code-${{ github.event.client_payload.tag }}
